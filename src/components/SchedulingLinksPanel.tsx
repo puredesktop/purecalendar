@@ -22,6 +22,15 @@ const Panel = styled.aside`
   background: var(--pure-chrome-paper, var(--platform-colors-surface));
   box-shadow: -12px 0 28px rgb(0 0 0 / 0.12);
   color: var(--platform-colors-text);
+
+  /* Narrow: the studio lies over the calendar, the whole width, instead of squeezing it to nothing. */
+  @media (max-width: 768px) {
+    position: absolute;
+    inset: 0 0 0 auto;
+    z-index: 21;
+    width: 100%;
+    min-width: 0;
+  }
 `
 
 const Header = styled.div`
@@ -35,6 +44,7 @@ const Header = styled.div`
 
 const Tabs = styled.div`
   display: flex;
+  flex-wrap: wrap;
   gap: 6px;
   padding: 8px 16px;
   border-bottom: 1px solid var(--pure-chrome-fence);
@@ -124,6 +134,10 @@ const FieldGrid = styled.div`
   display: grid;
   grid-template-columns: 1fr 1fr;
   gap: 8px;
+
+  @media (max-width: 480px) {
+    grid-template-columns: minmax(0, 1fr);
+  }
 `
 
 const Field = styled.label<{ $wide?: boolean }>`

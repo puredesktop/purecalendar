@@ -31,6 +31,15 @@ const Panel = styled.aside`
   background: var(--pure-chrome-paper, var(--platform-colors-surface));
   box-shadow: -18px 0 34px rgb(0 0 0 / 0.12);
   color: var(--platform-colors-text);
+
+  /* Narrow: the finder lies over the calendar, the whole width, instead of squeezing it to nothing. */
+  @media (max-width: 768px) {
+    position: absolute;
+    inset: 0 0 0 auto;
+    z-index: 21;
+    width: 100%;
+    min-width: 0;
+  }
 `
 
 const PanelHeader = styled.div`
@@ -68,6 +77,10 @@ const Fields = styled.div`
   display: grid;
   grid-template-columns: 1fr 1fr;
   gap: 10px;
+
+  @media (max-width: 480px) {
+    grid-template-columns: minmax(0, 1fr);
+  }
 `
 
 const Field = styled.label<{ $wide?: boolean }>`

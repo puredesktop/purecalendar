@@ -112,3 +112,50 @@ html:has([data-compact-room]) body {
 [data-compact-room] [data-compact-agenda] button:hover {
   background: light-dark(#f5f6f8, #272727);
 }
+
+/* Sepia: warm sheet, wells and hairlines in place of white and cool grey, light theme only. Literal values, not --n-*:
+   ui/styles.ts derives its sepia --n-* from the desk's --platform-colors-*, so pointing back would invite a cycle. */
+html:has([data-compact-room])[data-platform-surface-palette='sepia']:not([data-platform-theme='dark']),
+html:has([data-compact-room])[data-platform-surface-palette='sepia']:not([data-platform-theme='dark']) body,
+html:has([data-compact-room])[data-platform-surface-palette='sepia']:not([data-platform-theme='dark']) [data-compact-room],
+html:has([data-compact-room])[data-theme='sepia']:not([data-platform-theme='dark']),
+html:has([data-compact-room])[data-theme='sepia']:not([data-platform-theme='dark']) body,
+html:has([data-compact-room])[data-theme='sepia']:not([data-platform-theme='dark']) [data-compact-room] {
+  background: #fcf8ef;
+}
+html:has([data-compact-room])[data-platform-surface-palette='sepia']:not([data-platform-theme='dark']) [data-compact-room] [data-app='calendar'],
+html:has([data-compact-room])[data-theme='sepia']:not([data-platform-theme='dark']) [data-compact-room] [data-app='calendar'] {
+  --calendar-bg: #fcf8ef;
+  --calendar-page: #fcf8ef;
+  --calendar-surface: #fcf8ef;
+  --calendar-surface-muted: #f1e8d4;
+  --calendar-grid-line: #d9cbaf;
+  --pure-chrome-bar: #fcf8ef;
+  --pure-chrome-line: #d9cbaf;
+  --platform-colors-text: #33260f;
+  --platform-colors-text-secondary: #5a4a30;
+  --platform-colors-text-muted: #7a6a4f;
+  background: #fcf8ef;
+  color: #33260f;
+}
+html:has([data-compact-room])[data-platform-surface-palette='sepia']:not([data-platform-theme='dark']) [data-compact-room][data-compact-room] [data-app='calendar'] > main > header [aria-label='Calendar range controls'],
+html:has([data-compact-room])[data-theme='sepia']:not([data-platform-theme='dark']) [data-compact-room][data-compact-room] [data-app='calendar'] > main > header [aria-label='Calendar range controls'] {
+  border-color: #d2c3a5;
+  background: #fcf8ef;
+}
+html:has([data-compact-room])[data-platform-surface-palette='sepia']:not([data-platform-theme='dark']) [data-compact-room][data-compact-room] [data-app='calendar'] > main > header [aria-label='Calendar range controls'] > button:hover,
+html:has([data-compact-room])[data-theme='sepia']:not([data-platform-theme='dark']) [data-compact-room][data-compact-room] [data-app='calendar'] > main > header [aria-label='Calendar range controls'] > button:hover,
+html:has([data-compact-room])[data-platform-surface-palette='sepia']:not([data-platform-theme='dark']) [data-compact-room] [data-compact-agenda] button:hover,
+html:has([data-compact-room])[data-theme='sepia']:not([data-platform-theme='dark']) [data-compact-room] [data-compact-agenda] button:hover {
+  background: #f1e8d4;
+}
+html:has([data-compact-room])[data-platform-surface-palette='sepia']:not([data-platform-theme='dark']) [data-compact-room] [data-compact-agenda],
+html:has([data-compact-room])[data-theme='sepia']:not([data-platform-theme='dark']) [data-compact-room] [data-compact-agenda] {
+  background: #fcf8ef;
+}
+html:has([data-compact-room])[data-platform-surface-palette='sepia']:not([data-platform-theme='dark']) [data-compact-room] [data-compact-agenda] section + section,
+html:has([data-compact-room])[data-theme='sepia']:not([data-platform-theme='dark']) [data-compact-room] [data-compact-agenda] section + section {
+  border-top-color: #e8dcc4;
+}
+
+/* The 44px touch measure for coarse pointers lives in ui/styles.ts (CalendarStyles). */

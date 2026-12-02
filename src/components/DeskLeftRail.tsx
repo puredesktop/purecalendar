@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { styled } from 'styled-components'
 import { ChevronLeft, ChevronRight, Copy, Globe, Link2, Plus, X } from 'lucide-react'
 import type { Calendar, CalendarEvent, PinnedTimeZone, SchedulingLink } from '../types'
@@ -17,6 +17,71 @@ const Rail = styled.aside`
   border-right: 1px solid var(--pure-chrome-line);
   background: var(--platform-colors-surface-subtle);
   color: var(--platform-colors-text);
+
+  /* Narrow: the navigator lies over the calendar (the shell's Root is the frame) instead of taking its width. */
+  @media (max-width: 768px) {
+    position: absolute;
+    inset: 0 auto 0 0;
+    z-index: 21;
+    width: min(300px, calc(100% - 32px));
+    min-width: 0;
+    box-shadow: 18px 0 34px rgb(0 0 0 / 0.12);
+  }
+`
+
+const NARROW_QUERY = '(max-width: 768px)'
+
+/* Narrow only: the dimmed calendar behind the drawer; a press on it closes the drawer. */
+const Backdrop = styled.div`
+  display: none;
+
+  @media (max-width: 768px) {
+    display: block;
+    position: absolute;
+    inset: 0;
+    z-index: 20;
+    background: color-mix(in srgb, var(--platform-colors-text) 18%, transparent);
+  }
+`
+
+/* Narrow only: the drawer's own header, so it can be closed from inside. */
+const DrawerHead = styled.div`
+  display: none;
+
+  @media (max-width: 768px) {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    position: sticky;
+    top: 0;
+    z-index: 1;
+    padding: 0 4px 0 12px;
+    min-height: 52px;
+    border-bottom: 1px solid var(--pure-chrome-fence);
+    background: var(--platform-colors-surface-subtle);
+    font-size: 13px;
+    font-weight: 600;
+  }
+`
+
+const CloseBtn = styled.button`
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 44px;
+  height: 44px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--platform-radius-sm, 3px);
+  background: transparent;
+  color: var(--platform-colors-text-secondary);
+  cursor: pointer;
+
+  &:hover {
+    background: var(--platform-colors-surface-hover);
+    color: var(--platform-colors-text);
+  }
 `
 
 const Section = styled.section`
@@ -59,6 +124,15 @@ const SmallBtn = styled.button<{ $active?: boolean }>`
   &:hover {
     background: var(--platform-colors-surface-hover);
     color: var(--platform-colors-text);
+  }
+`
+
+/* The mini month's previous/next: 44px to press on touch or a narrow window. */
+const MiniNavBtn = styled(SmallBtn)`
+  @media (pointer: coarse), (max-width: 768px) {
+    justify-content: center;
+    min-width: 44px;
+    height: 44px;
   }
 `
 
@@ -110,6 +184,12 @@ const MiniDay = styled.button<{ $muted?: boolean; $today?: boolean; $selected?: 
 
   &:hover {
     background: ${props => (props.$today ? 'var(--platform-colors-accent-hover)' : 'var(--platform-colors-surface-hover)')};
+  }
+
+  /* Touch or narrow: each day is 44px tall to press; the seven columns still share the drawer's width. */
+  @media (pointer: coarse), (max-width: 768px) {
+    height: 44px;
+    min-width: 0;
   }
 `
 
@@ -244,6 +324,8 @@ export interface DeskLeftRailProps {
   onPreviewTimeZone: (timeZone: string | null) => void
   onOpenSchedulingStudio: () => void
   onCopyLink: (url: string) => void
+  /** Closes the navigator; on a narrow window it is a drawer, closed by its button, the backdrop or Escape. */
+  onClose: () => void
 }
 
 export function DeskLeftRail({
@@ -267,8 +349,25 @@ export function DeskLeftRail({
   onPreviewTimeZone,
   onOpenSchedulingStudio,
   onCopyLink,
+  onClose,
 }: DeskLeftRailProps) {
   const [monthOffset, setMonthOffset] = useState(0)
+  const closeRef = useRef<HTMLButtonElement>(null)
+  const onCloseRef = useRef(onClose)
+  onCloseRef.current = onClose
+
+  // As a drawer (narrow window), focus starts on its Close button and Escape closes it.
+  useEffect(() => {
+    if (typeof window.matchMedia !== 'function' || !window.matchMedia(NARROW_QUERY).matches) return
+    closeRef.current?.focus()
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape' || event.defaultPrevented || typeof window.matchMedia !== 'function' || !window.matchMedia(NARROW_QUERY).matches) return
+      event.preventDefault()
+      onCloseRef.current()
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [])
   const [addingTz, setAddingTz] = useState(false)
   const [tzDraft, setTzDraft] = useState('')
   const [copiedId, setCopiedId] = useState<string | null>(null)
@@ -317,17 +416,25 @@ export function DeskLeftRail({
   const homeSnap = getTimeZoneSnapshot(homeTimeZone, now, timeFormat)
 
   return (
+    <>
+    <Backdrop aria-hidden="true" onClick={onClose} />
     <Rail aria-label="Calendar navigator">
+      <DrawerHead>
+        <span>Navigator</span>
+        <CloseBtn ref={closeRef} type="button" aria-label="Close navigator" title="Close navigator" onClick={onClose}>
+          <X size={16} />
+        </CloseBtn>
+      </DrawerHead>
       <Section aria-label="Mini month">
         <MiniHeader>
           <span>{monthTitle}</span>
           <div>
-            <SmallBtn type="button" aria-label="Previous month" onClick={() => setMonthOffset(v => v - 1)}>
+            <MiniNavBtn type="button" aria-label="Previous month" onClick={() => setMonthOffset(v => v - 1)}>
               <ChevronLeft size={13} />
-            </SmallBtn>
-            <SmallBtn type="button" aria-label="Next month" onClick={() => setMonthOffset(v => v + 1)}>
+            </MiniNavBtn>
+            <MiniNavBtn type="button" aria-label="Next month" onClick={() => setMonthOffset(v => v + 1)}>
               <ChevronRight size={13} />
-            </SmallBtn>
+            </MiniNavBtn>
           </div>
         </MiniHeader>
         <MiniGrid>
@@ -479,5 +586,6 @@ export function DeskLeftRail({
         )}
       </Section>
     </Rail>
+    </>
   )
 }

@@ -464,6 +464,11 @@ const Root = styled.div`
   background: var(--calendar-bg);
   color: var(--platform-colors-text);
 
+  /* Narrow: the side panels (navigator, calendars, finder, booking links) lie over the calendar instead of squeezing it. */
+  @media (max-width: 768px) {
+    position: relative;
+  }
+
   && [role='group'][aria-label='Calendar view'] {
     border-color: var(--calendar-grid-line);
     background: var(--calendar-surface);
@@ -520,6 +525,10 @@ const DetailsOverlayBackdrop = styled.div`
   padding: 28px;
   background: rgb(18 22 28 / 0.26);
   backdrop-filter: blur(8px);
+
+  @media (max-width: 768px) {
+    padding: 12px;
+  }
 `
 
 const DetailsOverlay = styled.section`
@@ -538,6 +547,11 @@ const DetailsOverlay = styled.section`
   backdrop-filter: blur(24px) saturate(115%);
   color: var(--platform-colors-text, CanvasText);
   box-shadow: 0 24px 80px rgb(0 0 0 / 0.26);
+
+  @media (max-width: 768px) {
+    width: calc(100vw - 24px);
+    max-height: calc(100dvh - 24px);
+  }
 `
 
 const DetailsOverlayHeader = styled.div`
@@ -647,6 +661,10 @@ const DetailsOverlayBody = styled.div`
   overflow: auto;
   padding: 22px;
   background: transparent;
+
+  @media (max-width: 480px) {
+    padding: 12px;
+  }
 `
 
 const DetailsPanel = styled.div`
@@ -1008,6 +1026,15 @@ const CalendarDrawer = styled.aside.attrs(chrome('sidebar'))`
   order: -1;
   height: 100%;
   box-shadow: 18px 0 34px rgb(0 0 0 / 0.12);
+
+  @media (max-width: 768px) {
+    position: absolute;
+    inset: 0 auto 0 0;
+    z-index: 21;
+    width: min(340px, calc(100% - 32px));
+    max-width: none;
+    overflow-y: auto;
+  }
 `
 
 const DrawerHeader = styled.div`
@@ -1124,6 +1151,12 @@ const SearchInput = styled.input.attrs(chrome('field'))`
 const QuickAddInput = styled(SearchInput)`
   width: min(260px, 30vw);
   min-width: 150px;
+
+  @media (max-width: 768px) {
+    flex: 1 1 100%;
+    width: 100%;
+    min-width: 0;
+  }
 `
 
 const SearchResults = styled.div`
@@ -2087,6 +2120,10 @@ const Agenda = styled.div`
   display: grid;
   gap: 10px;
   padding: 18px 24px;
+
+  @media (max-width: 480px) {
+    padding: 12px;
+  }
 `
 
 const AgendaRow = styled(EventBlock)`
@@ -2933,6 +2970,13 @@ export function PureCalendarShell({
         showLeftRail: !(current.settings.showLeftRail ?? false),
       },
     }))
+  }, [setStore])
+
+  // Closing the navigator from inside it (its drawer's Close, backdrop or Escape) hands focus back to the Navigator toggle.
+  const navigatorToggleRef = useRef<HTMLButtonElement>(null)
+  const closeLeftRail = useCallback(() => {
+    setStore(current => ({ ...current, settings: { ...current.settings, showLeftRail: false } }))
+    window.requestAnimationFrame(() => navigatorToggleRef.current?.focus())
   }, [setStore])
 
   const toggleTimeFormat = useCallback(() => {
@@ -5889,6 +5933,7 @@ export function PureCalendarShell({
           onPreviewTimeZone={setPreviewTimeZone}
           onOpenSchedulingStudio={() => setSchedulingPanelOpen(true)}
           onCopyLink={url => void navigator.clipboard?.writeText(url).catch(() => undefined)}
+          onClose={closeLeftRail}
         />
       )}
       <Main>
@@ -5968,8 +6013,10 @@ export function PureCalendarShell({
         <Toolbar style={hideInCompact}>
           <ToolbarGroup>
             <Button
+              ref={navigatorToggleRef}
               size="sm"
               variant={showLeftRail ? 'primary' : 'subtle'}
+              aria-expanded={showLeftRail}
               onClick={toggleLeftRail}
               title="Toggle navigator rail with mini-month, world clocks, calendars, and links ([)"
             >
