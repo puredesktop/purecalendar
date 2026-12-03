@@ -134,6 +134,13 @@ export function compactDayHeading(
  * act on a selected event nobody can see.
  */
 export function compactIgnoresCommand(command: CalendarCommandId, detailsOpen: boolean): boolean {
-  if (command === 'search' || command.startsWith('view-')) return true
+  if (
+    command === 'search' ||
+    command === 'quick-add' ||
+    command === 'auto-timeblock' ||
+    command.startsWith('view-')
+  ) {
+    return true
+  }
   return command === 'delete-selected-event' && !detailsOpen
 }

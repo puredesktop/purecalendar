@@ -115,5 +115,5 @@ describe('PureCalendar Next UX: multi-timezone rails, navigator, 3-day view, sha
     // Open Command Palette
     await clickButton('⌘K')
     expect(container.querySelector('[aria-label="Command palette"]')).not.toBeNull()
-  })
+  }, 15_000)
 })

@@ -1,5 +1,7 @@
 export type CalendarCommandId =
   | 'new-event'
+  | 'quick-add'
+  | 'auto-timeblock'
   | 'search'
   | 'undo-last-change'
   | 'today'
@@ -24,6 +26,8 @@ export type CalendarCommandId =
  */
 const COMMANDS_BY_SHORTCUT = new Map<string, CalendarCommandId>([
   ['n', 'new-event'],
+  ['q', 'quick-add'],
+  ['b', 'auto-timeblock'],
   ['/', 'search'],
   ['t', 'today'],
   ['arrowleft', 'previous-range'],

@@ -1,0 +1,352 @@
+import { describe, expect, it } from 'vitest'
+import { calendarFixture } from '../test/calendarFixtures'
+import { instantFromZonedWallTime } from './calendarModel'
+import {
+  buildFocusDefenseRequests,
+  commitApprovedTimeblocks,
+  computeFreeSlots,
+  countActiveEvents,
+  DEFAULT_AUTO_TIMEBLOCK_CONFIG,
+  generateAutoTimeblockPlan,
+  normalizeCrossAppProposals,
+  openStoreTasksToRequests,
+  proposedTimeblockToDraftEvent,
+  rejectProposedTimeblock,
+  undoAcceptedTimeblockBatch,
+  type TimeblockRequest,
+} from './autoTimeblock'
+import type { CalendarEvent } from '../types'
+
+const TZ = 'America/Los_Angeles'
+
+function makeEvent(
+  id: string,
+  dateKey: string,
+  startHour: number,
+  startMin: number,
+  endHour: number,
+  endMin: number,
+  extra: Partial<CalendarEvent> = {},
+): CalendarEvent {
+  return {
+    id,
+    calendarId: 'cal_work',
+    title: id,
+    description: '',
+    startsAt: instantFromZonedWallTime(dateKey, startHour, startMin, TZ),
+    endsAt: instantFromZonedWallTime(dateKey, endHour, endMin, TZ),
+    timeZone: TZ,
+    allDay: false,
+    status: 'confirmed',
+    lifecycle: 'active',
+    visibility: 'default',
+    busyStatus: 'busy',
+    attendees: [],
+    reminders: [],
+    attachments: [],
+    linkedItems: [],
+    source: 'provider',
+    syncState: 'synced',
+    ...extra,
+  }
+}
+
+describe('autoTimeblock engine', () => {
+  it('computes conflict-free slots respecting work hours, lunch buffer, weekends, cancelled/free events, and nowMs', () => {
+    // 2026-12-03 is Thursday, 2026-12-04 Friday, 2026-12-05 Sat, 2026-12-06 Sun, 2026-12-07 Mon
+    const events: CalendarEvent[] = [
+      makeEvent('standup', '2026-12-03', 9, 0, 10, 0),
+      makeEvent('cancelled_sync', '2026-12-03', 10, 0, 11, 0, {
+        status: 'cancelled',
+      }),
+      makeEvent('free_hold', '2026-12-03', 10, 0, 11, 0, {
+        busyStatus: 'free',
+      }),
+      makeEvent('design_review', '2026-12-03', 14, 0, 15, 30),
+    ]
+
+    const config = DEFAULT_AUTO_TIMEBLOCK_CONFIG(TZ, '2026-12-03', {
+      horizonDays: 5,
+      workStartMinutes: 9 * 60,
+      workEndMinutes: 17 * 60 + 30,
+      lunchBufferEnabled: true,
+      lunchStartMinutes: 12 * 60,
+      lunchEndMinutes: 13 * 60,
+      nowMs: Date.parse(instantFromZonedWallTime('2026-12-03', 9, 10, TZ)),
+    })
+
+    const slots = computeFreeSlots(events, config)
+    const thuSlots = slots.filter(s => s.dateKey === '2026-12-03')
+    // Thursday slots: 10:00–12:00 (120m), 13:00–14:00 (60m), 15:30–17:30 (120m)
+    expect(thuSlots).toHaveLength(3)
+    expect(thuSlots.map(s => s.durationMinutes)).toEqual([120, 60, 120])
+    expect(thuSlots.map(s => s.window)).toEqual([
+      'morning',
+      'afternoon',
+      'afternoon',
+    ])
+
+    // Saturday & Sunday must be skipped for Mon-Fri working days
+    expect(slots.some(s => s.dateKey === '2026-12-05')).toBe(false)
+    expect(slots.some(s => s.dateKey === '2026-12-06')).toBe(false)
+    // Friday and Monday included
+    expect(slots.some(s => s.dateKey === '2026-12-04')).toBe(true)
+    expect(slots.some(s => s.dateKey === '2026-12-07')).toBe(true)
+  })
+
+  it('packs tasks by priority and deadline, respects preferred windows, and never overlaps existing events', () => {
+    const events: CalendarEvent[] = [
+      makeEvent('meeting_1', '2026-12-03', 9, 0, 10, 30),
+      makeEvent('meeting_2', '2026-12-03', 14, 0, 15, 0),
+    ]
+    const requests: TimeblockRequest[] = [
+      {
+        id: 'low_1',
+        title: 'Clean up backlog',
+        durationMinutes: 60,
+        priority: 'low',
+        preferredWindow: 'morning',
+        kind: 'task',
+      },
+      {
+        id: 'urgent_1',
+        title: 'Ship release notes',
+        durationMinutes: 90,
+        priority: 'urgent',
+        deadline: '2026-12-03',
+        preferredWindow: 'morning',
+        kind: 'task',
+      },
+      {
+        id: 'high_afternoon',
+        title: 'Architecture review prep',
+        durationMinutes: 60,
+        priority: 'high',
+        deadline: '2026-12-03',
+        preferredWindow: 'afternoon',
+        kind: 'task',
+      },
+    ]
+
+    const config = DEFAULT_AUTO_TIMEBLOCK_CONFIG(TZ, '2026-12-03', {
+      horizonDays: 3,
+      nowMs: Date.parse(instantFromZonedWallTime('2026-12-03', 8, 0, TZ)),
+    })
+
+    const plan = generateAutoTimeblockPlan(requests, events, config)
+
+    expect(plan.unschedulable).toHaveLength(0)
+    expect(plan.proposals).toHaveLength(3)
+    // Priority ordering: urgent first, then high, then low
+    expect(plan.proposals.map(p => p.requestId)).toEqual([
+      'urgent_1',
+      'high_afternoon',
+      'low_1',
+    ])
+
+    // Urgent gets Thu morning 10:30–12:00
+    const urgent = plan.proposals[0]!
+    expect(urgent.startsAt).toBe(instantFromZonedWallTime('2026-12-03', 10, 30, TZ))
+    expect(urgent.endsAt).toBe(instantFromZonedWallTime('2026-12-03', 12, 0, TZ))
+    expect(urgent.matchedPreferredWindow).toBe(true)
+
+    // High afternoon gets Thu 13:00–14:00 (after lunch, before 14:00 meeting)
+    const high = plan.proposals[1]!
+    expect(high.startsAt).toBe(instantFromZonedWallTime('2026-12-03', 13, 0, TZ))
+    expect(high.endsAt).toBe(instantFromZonedWallTime('2026-12-03', 14, 0, TZ))
+    expect(high.matchedPreferredWindow).toBe(true)
+
+    // Verify zero overlap against every existing event and between all proposals
+    for (const proposal of plan.proposals) {
+      const ps = Date.parse(proposal.startsAt)
+      const pe = Date.parse(proposal.endsAt)
+      for (const existing of events) {
+        const es = Date.parse(existing.startsAt)
+        const ee = Date.parse(existing.endsAt)
+        expect(ps < ee && pe > es).toBe(false)
+      }
+    }
+    for (let i = 0; i < plan.proposals.length; i += 1) {
+      for (let j = i + 1; j < plan.proposals.length; j += 1) {
+        const a = plan.proposals[i]!
+        const b = plan.proposals[j]!
+        expect(
+          Date.parse(a.startsAt) < Date.parse(b.endsAt) &&
+            Date.parse(a.endsAt) > Date.parse(b.startsAt),
+        ).toBe(false)
+      }
+    }
+  })
+
+  it('enforces the Proposal-First non-mutation invariant: never silently commits active events', () => {
+    const store = calendarFixture()
+    const snapshotJson = JSON.stringify(store)
+    const activeBefore = countActiveEvents(store.events)
+    const config = DEFAULT_AUTO_TIMEBLOCK_CONFIG(TZ, '2026-12-03', {
+      horizonDays: 5,
+      focusDefenseHoursPerDay: 2,
+      nowMs: Date.parse(instantFromZonedWallTime('2026-12-03', 8, 0, TZ)),
+    })
+    const requests = openStoreTasksToRequests(store.tasks)
+    const plan = generateAutoTimeblockPlan(requests, store.events, config, {
+      includeFocusDefense: true,
+    })
+
+    // Store is completely untouched!
+    expect(JSON.stringify(store)).toBe(snapshotJson)
+    expect(countActiveEvents(store.events)).toBe(activeBefore)
+    expect(plan.proposals.length).toBeGreaterThan(0)
+    // Every single generated proposal is staged strictly as 'draft' + 'proposed'
+    for (const proposal of plan.proposals) {
+      expect(proposal.lifecycle).toBe('draft')
+      expect(proposal.status).toBe('proposed')
+      const draftEvent = proposedTimeblockToDraftEvent(proposal, 'cal_focus', TZ)
+      expect(draftEvent.lifecycle).toBe('draft')
+      expect(draftEvent.status).toBe('tentative')
+    }
+  })
+
+  it('flags unschedulable tasks cleanly with actionable reason and quick-fix actions', () => {
+    // Pack Thursday almost full, leaving only a 45m gap 11:15-12:00
+    const events: CalendarEvent[] = [
+      makeEvent('m1', '2026-12-03', 9, 0, 11, 15),
+      makeEvent('m2', '2026-12-03', 13, 0, 17, 30),
+    ]
+    const requests: TimeblockRequest[] = [
+      {
+        id: 'big_task',
+        title: 'Write grant proposal',
+        durationMinutes: 120,
+        priority: 'urgent',
+        deadline: '2026-12-03',
+        preferredWindow: 'morning',
+        kind: 'task',
+      },
+    ]
+    const config = DEFAULT_AUTO_TIMEBLOCK_CONFIG(TZ, '2026-12-03', {
+      horizonDays: 2,
+      nowMs: Date.parse(instantFromZonedWallTime('2026-12-03', 8, 0, TZ)),
+    })
+
+    const plan = generateAutoTimeblockPlan(requests, events, config)
+    expect(plan.proposals).toHaveLength(0)
+    expect(plan.unschedulable).toHaveLength(1)
+    const flagged = plan.unschedulable[0]!
+    expect(flagged.largestAvailableSlotMinutes).toBe(45)
+    expect(flagged.reason).toContain('120m')
+    expect(flagged.reason).toContain('45m')
+    const kinds = flagged.quickActions.map(a => a.kind)
+    expect(kinds).toContain('shorten')
+    expect(kinds).toContain('clear-deadline')
+    expect(kinds).toContain('extend-horizon')
+    expect(kinds).toContain('disable-lunch')
+    const shorten = flagged.quickActions.find(a => a.kind === 'shorten')
+    expect(shorten && shorten.kind === 'shorten' && shorten.suggestedDurationMinutes).toBe(45)
+  })
+
+  it('supports Accept Per-Block, Accept All, Reject, Stage as Drafts, and full Undo of accepted batch', () => {
+    const store = calendarFixture()
+    const initialEventCount = store.events.length
+    const config = DEFAULT_AUTO_TIMEBLOCK_CONFIG(TZ, '2026-12-03', {
+      horizonDays: 3,
+      nowMs: Date.parse(instantFromZonedWallTime('2026-12-03', 8, 0, TZ)),
+    })
+    const requests: TimeblockRequest[] = [
+      ...openStoreTasksToRequests(store.tasks),
+      {
+        id: 'custom_1',
+        title: 'Deep coding sprint',
+        durationMinutes: 60,
+        priority: 'high',
+        preferredWindow: 'morning',
+        kind: 'focus',
+      },
+      {
+        id: 'custom_2',
+        title: 'Inbox zero pass',
+        durationMinutes: 30,
+        priority: 'low',
+        preferredWindow: 'afternoon',
+        kind: 'task',
+      },
+    ]
+    const plan = generateAutoTimeblockPlan(requests, store.events, config)
+    expect(plan.proposals).toHaveLength(3)
+
+    // 1. Reject one block — store unchanged
+    const afterReject = rejectProposedTimeblock(plan.proposals, plan.proposals[2]!.id)
+    expect(afterReject[2]!.status).toBe('rejected')
+    expect(store.events).toHaveLength(initialEventCount)
+
+    // 2. Accept Per-Block (first proposal)
+    const singleCommit = commitApprovedTimeblocks(
+      store,
+      afterReject,
+      [afterReject[0]!.id],
+      TZ,
+      'active',
+    )
+    expect(singleCommit.undoBatch).not.toBeNull()
+    expect(singleCommit.store.events).toHaveLength(initialEventCount + 1)
+    expect(singleCommit.proposals[0]!.status).toBe('accepted')
+    expect(singleCommit.proposals[1]!.status).toBe('proposed')
+
+    // 3. Accept All remaining proposed blocks
+    const remainingIds = singleCommit.proposals
+      .filter(p => p.status === 'proposed')
+      .map(p => p.id)
+    const batchCommit = commitApprovedTimeblocks(
+      singleCommit.store,
+      singleCommit.proposals,
+      remainingIds,
+      TZ,
+      'active',
+    )
+    expect(batchCommit.undoBatch?.createdEventIds).toHaveLength(1)
+    expect(batchCommit.store.events).toHaveLength(initialEventCount + 2)
+
+    // 4. Undo the batch commit
+    const undone = undoAcceptedTimeblockBatch(
+      batchCommit.store,
+      batchCommit.proposals,
+      batchCommit.undoBatch!,
+    )
+    expect(undone.store.events).toHaveLength(initialEventCount + 1)
+    expect(undone.proposals[1]!.status).toBe('proposed')
+    expect(undone.proposals[1]!.lifecycle).toBe('draft')
+
+    // 5. Undo the first single commit too — back to exact initial count
+    const fullyUndone = undoAcceptedTimeblockBatch(
+      undone.store,
+      undone.proposals,
+      singleCommit.undoBatch!,
+    )
+    expect(fullyUndone.store.events).toHaveLength(initialEventCount)
+    expect(fullyUndone.proposals[0]!.status).toBe('proposed')
+  })
+
+  it('normalizes cross-app PureTasks / PureMail proposals and generates focus defense blocks', () => {
+    const normalized = normalizeCrossAppProposals([
+      {
+        title: '  Draft investor update  ',
+        durationMinutes: 90,
+        priority: 'urgent',
+        preferredWindow: 'morning',
+        sourceApp: 'PureMail',
+      },
+      { title: '   ' }, // ignored empty
+    ])
+    expect(normalized).toHaveLength(1)
+    expect(normalized[0]!.title).toBe('Draft investor update')
+    expect(normalized[0]!.sourceLabel).toBe('PureMail')
+    expect(normalized[0]!.kind).toBe('imported')
+
+    const config = DEFAULT_AUTO_TIMEBLOCK_CONFIG(TZ, '2026-12-03', {
+      horizonDays: 4, // Thu, Fri, Sat, Sun -> 2 working days
+      focusDefenseHoursPerDay: 2,
+    })
+    const focusBlocks = buildFocusDefenseRequests(config)
+    expect(focusBlocks).toHaveLength(2)
+    expect(focusBlocks[0]!.durationMinutes).toBe(120)
+  })
+})
