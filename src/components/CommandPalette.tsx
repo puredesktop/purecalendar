@@ -77,6 +77,8 @@ export interface CommandPaletteProps {
   onChangeView: (view: CalendarView) => void
   onGoToday: () => void
   onNewEvent: () => void
+  onFocusQuickAdd?: () => void
+  onOpenAutoTimeblock?: () => void
   onToggleShareAvailability: () => void
   onOpenTimeFinder: () => void
   onOpenSchedulingStudio: () => void
@@ -103,6 +105,8 @@ export function CommandPalette({
   onChangeView,
   onGoToday,
   onNewEvent,
+  onFocusQuickAdd,
+  onOpenAutoTimeblock,
   onToggleShareAvailability,
   onOpenTimeFinder,
   onOpenSchedulingStudio,
@@ -127,6 +131,12 @@ export function CommandPalette({
   const commands = useMemo<PaletteCommand[]>(() => {
     const base: PaletteCommand[] = [
       { id: 'new', label: 'New calendar event', hint: 'N', keywords: 'create add event', run: onNewEvent },
+      ...(onFocusQuickAdd
+        ? [{ id: 'quick-add', label: 'Natural-language Quick Add', hint: 'Q', keywords: 'nlp quick add parse event', run: onFocusQuickAdd }]
+        : []),
+      ...(onOpenAutoTimeblock
+        ? [{ id: 'auto-timeblock', label: 'Auto-Timeblock proposals & focus defense', hint: 'B', keywords: 'reclaim focus defense timeblock schedule tasks', run: onOpenAutoTimeblock }]
+        : []),
       { id: 'share', label: 'Share availability on grid (pick slots)', hint: 'S', keywords: 'slots propose hold link', run: onToggleShareAvailability },
       { id: 'finder', label: 'Open multi-timezone overlap finder', hint: 'F', keywords: 'find time timezone matrix world time buddy', run: onOpenTimeFinder },
       { id: 'links', label: 'Open booking links & polls studio', hint: 'L', keywords: 'cal.com calendly booking links polls purecloud', run: onOpenSchedulingStudio },
@@ -182,6 +192,8 @@ export function CommandPalette({
     onCopyLink,
     onGoToday,
     onNewEvent,
+    onFocusQuickAdd,
+    onOpenAutoTimeblock,
     onOpenSchedulingStudio,
     onOpenTimeFinder,
     onPinTimeZone,

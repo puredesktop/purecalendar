@@ -85,6 +85,29 @@ import { EventTimeZoneStrip } from './EventTimeZoneStrip'
 import { ShareAvailabilityBar } from './ShareAvailabilityBar'
 import { SchedulingLinksPanel } from './SchedulingLinksPanel'
 import { CommandPalette } from './CommandPalette'
+import { AutoTimeblockPanel } from './AutoTimeblockPanel'
+import { NlpQuickAddBar } from './NlpQuickAddBar'
+import {
+  commitApprovedTimeblocks,
+  DEFAULT_AUTO_TIMEBLOCK_CONFIG,
+  generateAutoTimeblockPlan,
+  normalizeCrossAppProposals,
+  openStoreTasksToRequests,
+  proposalOverlapsLiveEvents,
+  rejectProposedTimeblock,
+  resolveTimeblockCalendarId,
+  undoAcceptedTimeblockBatch,
+  type AcceptedTimeblockBatch,
+  type AutoTimeblockConfig,
+  type AutoTimeblockPlan,
+  type CrossAppProposalItem,
+  type TimeblockRequest,
+  type UnschedulableQuickAction,
+} from '../lib/autoTimeblock'
+import {
+  buildEventFromParsedNlp,
+  type ParsedNlpEvent,
+} from '../lib/nlpEventParser'
 import { useSchedulingLinks } from '../hooks/useSchedulingLinks'
 import { openPureMailCompose, utf8ToBase64 } from '../lib/schedulingClient'
 import { formatProposedSlotsText } from '../lib/overlapMatrix'
@@ -1386,17 +1409,6 @@ const SearchInput = styled.input.attrs(chrome('field'))`
   width: 100%;
 `
 
-const QuickAddInput = styled(SearchInput)`
-  width: min(260px, 30vw);
-  min-width: 150px;
-
-  @media (max-width: 768px) {
-    flex: 1 1 100%;
-    width: 100%;
-    min-width: 0;
-  }
-`
-
 const SearchResults = styled.div`
   position: absolute;
   top: calc(100% + 6px);
@@ -1717,6 +1729,170 @@ const ProposedSlotBlock = styled.button`
 
   &:hover {
     background: color-mix(in srgb, var(--platform-colors-accent) 20%, var(--calendar-page));
+  }
+`
+
+/*
+ * Phase 11 grid ghosts. Both are 0-radius, PureSans, with a straight 3px
+ * leading edge like committed events, a 1px dashed frame (crisp at every
+ * zoom), and backgrounds mixed from --calendar-page so they tint correctly
+ * in Light, Dark and Sepia. Auto-timeblock proposals are striped; the live
+ * Quick Add preview is a flat tint so the two never read as the same thing.
+ */
+const AutoTimeblockGhostBlock = styled.div`
+  position: absolute;
+  left: 6px;
+  right: 6px;
+  z-index: ${GRID_Z_EVENT + 2};
+  box-sizing: border-box;
+  display: grid;
+  align-content: start;
+  gap: 3px;
+  min-width: 0;
+  overflow: hidden;
+  padding: 4px 7px 4px 8px;
+  border: 1px dashed var(--p-text, var(--platform-colors-accent));
+  border-left: 3px solid var(--p-text, var(--platform-colors-accent));
+  border-radius: 0;
+  background: repeating-linear-gradient(
+    -45deg,
+    color-mix(in srgb, var(--p-text, var(--platform-colors-accent)) 11%, var(--calendar-page)),
+    color-mix(in srgb, var(--p-text, var(--platform-colors-accent)) 11%, var(--calendar-page)) 6px,
+    color-mix(in srgb, var(--p-text, var(--platform-colors-accent)) 3%, var(--calendar-page)) 6px,
+    color-mix(in srgb, var(--p-text, var(--platform-colors-accent)) 3%, var(--calendar-page)) 12px
+  );
+  color: var(--n-ink, var(--calendar-ink));
+  font-family: var(--pure-font-ui, var(--platform-typography-font-family));
+  font-size: 11.5px;
+  text-align: left;
+
+  &:hover,
+  &:focus-within {
+    border-style: solid;
+    border-left-width: 3px;
+    box-shadow: 0 2px 8px rgb(0 0 0 / 0.12);
+  }
+
+  strong {
+    display: block;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: 12px;
+    font-weight: 700;
+    line-height: 1.2;
+  }
+
+  small {
+    display: block;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    color: var(--n-soft, var(--calendar-ink-faint));
+    font-size: 10.5px;
+    line-height: 1.25;
+    font-variant-numeric: tabular-nums;
+  }
+`
+
+const GhostActionRow = styled.div`
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  margin-top: 2px;
+`
+
+const GhostMiniBtn = styled.button<{ $primary?: boolean }>`
+  display: inline-flex;
+  align-items: center;
+  min-height: 18px;
+  padding: 0 7px;
+  border: 1px solid
+    ${({ $primary }) =>
+      $primary
+        ? 'var(--p-text, var(--platform-colors-accent))'
+        : 'var(--n-line, var(--platform-colors-border))'};
+  border-radius: 0;
+  background: ${({ $primary }) =>
+    $primary
+      ? 'var(--p-text, var(--platform-colors-accent))'
+      : 'var(--n-sheet, var(--calendar-page))'};
+  color: ${({ $primary }) =>
+    $primary
+      ? 'var(--p-on-text, #ffffff)'
+      : 'var(--n-ink, var(--calendar-ink))'};
+  font-family: var(--pure-font-ui, var(--platform-typography-font-family));
+  font-size: 10.5px;
+  font-weight: 700;
+  line-height: 16px;
+  white-space: nowrap;
+  cursor: pointer;
+
+  &:hover {
+    background: ${({ $primary }) =>
+      $primary
+        ? 'var(--p-deep, var(--p-text, var(--platform-colors-accent)))'
+        : 'var(--n-hover, var(--platform-colors-surface-hover))'};
+    border-color: ${({ $primary }) =>
+      $primary
+        ? 'var(--p-deep, var(--p-text, var(--platform-colors-accent)))'
+        : 'var(--n-strong, var(--platform-colors-border))'};
+    color: ${({ $primary }) =>
+      $primary ? 'var(--p-on-deep, var(--p-on-text, #ffffff))' : 'var(--n-ink, var(--calendar-ink))'};
+  }
+
+  &:focus-visible {
+    outline: 2px solid var(--p-text, var(--platform-colors-accent));
+    outline-offset: 1px;
+  }
+`
+
+const NlpQuickAddGhostBlock = styled.div`
+  position: absolute;
+  left: 6px;
+  right: 6px;
+  z-index: ${GRID_Z_EVENT + 2};
+  box-sizing: border-box;
+  display: grid;
+  align-content: start;
+  gap: 2px;
+  min-width: 0;
+  overflow: hidden;
+  padding: 4px 7px 4px 8px;
+  border: 1px dashed var(--p-text, var(--platform-colors-accent));
+  border-left: 3px solid var(--p-text, var(--platform-colors-accent));
+  border-radius: 0;
+  background: color-mix(in srgb, var(--p-text, var(--platform-colors-accent)) 14%, var(--calendar-page));
+  color: var(--n-ink, var(--calendar-ink));
+  font-family: var(--pure-font-ui, var(--platform-typography-font-family));
+  font-size: 11.5px;
+  pointer-events: none;
+
+  strong {
+    display: block;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: 12px;
+    font-weight: 700;
+    line-height: 1.2;
+  }
+
+  small {
+    display: block;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    color: var(--n-soft, var(--calendar-ink-faint));
+    font-size: 10.5px;
+    line-height: 1.25;
+    font-variant-numeric: tabular-nums;
   }
 `
 
@@ -4064,6 +4240,8 @@ export function PureCalendarShell({
    * still becomes a titled draft at the default hour.
    */
   const [quickAddValue, setQuickAddValue] = useState('')
+  const quickAddInputRef = useRef<HTMLInputElement>(null)
+  const [nlpParsedPreview, setNlpParsedPreview] = useState<ParsedNlpEvent | null>(null)
   const quickAdd = (input: string): CalendarEvent | null => {
     const event = quickAddCalendarEvent(store, input, {
       timeZone: displayTimeZone,
@@ -4085,11 +4263,395 @@ export function PureCalendarShell({
     setDetailsOpen(true)
     return event
   }
-  const submitQuickAdd = (): void => {
-    const input = quickAddValue.trim()
-    if (!input) return
-    if (quickAdd(input)) setQuickAddValue('')
-  }
+
+  const commitParsedNlpEvent = useCallback(
+    (parsed: ParsedNlpEvent, lifecycle: 'active' | 'draft'): void => {
+      const baseStore =
+        resolveTimeblockCalendarId(latestStoreRef.current)
+          ? latestStoreRef.current
+          : ensureLocalCalendar(latestStoreRef.current).store
+      const event = buildEventFromParsedNlp(baseStore, parsed, displayTimeZone, lifecycle)
+      if (!event) {
+        setDraftError('No editable calendar is available.')
+        return
+      }
+      setStore(current => {
+        const ensured = resolveTimeblockCalendarId(current)
+          ? current
+          : ensureLocalCalendar(current).store
+        return { ...ensured, events: [...ensured.events, event] }
+      })
+      recordUserOperation(
+        'calendar.event.create',
+        lifecycle === 'draft'
+          ? `Staged draft event "${event.title}" via NLP quick add`
+          : `Added event "${event.title}" via NLP quick add`,
+      )
+      setQuickAddValue('')
+      setNlpParsedPreview(null)
+      if (!compact) setAnchorDate(new Date(event.startsAt))
+      setSelectedEventId(event.id)
+      setSelectedTaskId(null)
+      setDraftError(null)
+      if (lifecycle === 'draft') {
+        setDetailsOpen(true)
+      }
+    },
+    [compact, displayTimeZone],
+  )
+
+  // Proposal-First Auto-Timeblocking (Reclaim Killer) state
+  const [autoTimeblockOpen, setAutoTimeblockOpen] = useState(false)
+  const [autoTimeblockOverrides, setAutoTimeblockOverrides] = useState<
+    Partial<AutoTimeblockConfig>
+  >({
+    horizonDays: 5,
+    lunchBufferEnabled: true,
+    focusDefenseHoursPerDay: 1.5,
+    focusDefenseWindow: 'morning',
+  })
+  const [customTimeblockRequests, setCustomTimeblockRequests] = useState<
+    TimeblockRequest[]
+  >([])
+  const [dismissedTaskRequestIds, setDismissedTaskRequestIds] = useState<
+    string[]
+  >([])
+  const [autoTimeblockPlan, setAutoTimeblockPlan] =
+    useState<AutoTimeblockPlan | null>(null)
+  const [lastAcceptedBatch, setLastAcceptedBatch] =
+    useState<AcceptedTimeblockBatch | null>(null)
+
+  const crossAppCandidates = useMemo<CrossAppProposalItem[]>(() => {
+    if (!autoTimeblockOpen || typeof window === 'undefined') return []
+    const keys = [
+      'puretasks.calendarProposals',
+      'puremail.calendarProposals',
+      'purescience.calendarProposals',
+    ]
+    const collected: CrossAppProposalItem[] = []
+    for (const key of keys) {
+      try {
+        const raw = window.localStorage?.getItem(key)
+        if (!raw) continue
+        const parsed = JSON.parse(raw) as unknown
+        if (Array.isArray(parsed)) {
+          for (const item of parsed) {
+            if (item && typeof item === 'object' && typeof (item as { title?: unknown }).title === 'string') {
+              collected.push(item as CrossAppProposalItem)
+            }
+          }
+        }
+      } catch {
+        // Ignore malformed local outbox entries.
+      }
+    }
+    return collected
+  }, [autoTimeblockOpen])
+
+  const effectiveTimeblockConfig = useMemo<AutoTimeblockConfig>(() => {
+    const startKey = dateKeyInTimeZone(anchorDate, displayTimeZone)
+    return DEFAULT_AUTO_TIMEBLOCK_CONFIG(displayTimeZone, startKey, {
+      workingDays: availability.availableDays,
+      workStartMinutes: (availability.availableStartHour ?? 9) * 60,
+      workEndMinutes: (availability.availableEndHour ?? 17) * 60,
+      ...autoTimeblockOverrides,
+    })
+  }, [
+    anchorDate,
+    availability.availableDays,
+    availability.availableStartHour,
+    availability.availableEndHour,
+    autoTimeblockOverrides,
+    displayTimeZone,
+  ])
+
+  const combinedTimeblockRequests = useMemo<TimeblockRequest[]>(() => {
+    const dismissed = new Set(dismissedTaskRequestIds)
+    const fromStore = openStoreTasksToRequests(store.tasks, store.events).filter(
+      req => !dismissed.has(req.id),
+    )
+    const seen = new Set(fromStore.map(r => r.id))
+    const extras = customTimeblockRequests.filter(req => !seen.has(req.id))
+    return [...fromStore, ...extras]
+  }, [store.tasks, store.events, dismissedTaskRequestIds, customTimeblockRequests])
+
+  const runTimeblockProposalEngine = useCallback(
+    (
+      nextRequests: readonly TimeblockRequest[],
+      nextConfig: AutoTimeblockConfig,
+    ) => {
+      const visibleCalIds = new Set(
+        latestStoreRef.current.calendars.filter(c => c.visible).map(c => c.id),
+      )
+      const visibleEvs = latestStoreRef.current.events.filter(e =>
+        visibleCalIds.has(e.calendarId),
+      )
+      // Proposal-First invariant: generateAutoTimeblockPlan NEVER mutates store.events!
+      const plan = generateAutoTimeblockPlan(
+        nextRequests,
+        visibleEvs,
+        { ...nextConfig, nowMs: Date.now() },
+        { includeFocusDefense: nextConfig.focusDefenseHoursPerDay > 0 },
+      )
+      setAutoTimeblockPlan(plan)
+    },
+    [],
+  )
+
+  const handleGenerateTimeblockPlan = useCallback(() => {
+    runTimeblockProposalEngine(combinedTimeblockRequests, effectiveTimeblockConfig)
+  }, [
+    combinedTimeblockRequests,
+    effectiveTimeblockConfig,
+    runTimeblockProposalEngine,
+  ])
+
+  const handleAddTimeblockRequest = useCallback((req: TimeblockRequest) => {
+    setCustomTimeblockRequests(prev => [...prev, req])
+  }, [])
+
+  const handleRemoveTimeblockRequest = useCallback((requestId: string) => {
+    setCustomTimeblockRequests(prev => prev.filter(r => r.id !== requestId))
+    setDismissedTaskRequestIds(prev =>
+      prev.includes(requestId) ? prev : [...prev, requestId],
+    )
+  }, [])
+
+  const handleImportCrossAppProposals = useCallback(
+    (items?: CrossAppProposalItem[]) => {
+      const source = items && items.length > 0 ? items : crossAppCandidates
+      if (source.length === 0) return
+      const normalized = normalizeCrossAppProposals(source)
+      setCustomTimeblockRequests(prev => {
+        const existingIds = new Set(prev.map(r => r.id))
+        const added = normalized.filter(r => !existingIds.has(r.id))
+        const next = [...prev, ...added]
+        const dismissed = new Set(dismissedTaskRequestIds)
+        const fromStore = openStoreTasksToRequests(
+          latestStoreRef.current.tasks,
+          latestStoreRef.current.events,
+        ).filter(req => !dismissed.has(req.id))
+        const seen = new Set(fromStore.map(r => r.id))
+        const merged = [...fromStore, ...next.filter(r => !seen.has(r.id))]
+        runTimeblockProposalEngine(merged, effectiveTimeblockConfig)
+        return next
+      })
+    },
+    [
+      crossAppCandidates,
+      dismissedTaskRequestIds,
+      effectiveTimeblockConfig,
+      runTimeblockProposalEngine,
+    ],
+  )
+
+  const handleCommitProposals = useCallback(
+    (proposalIds: string[], mode: 'active' | 'draft') => {
+      if (!autoTimeblockPlan || proposalIds.length === 0) return
+      // Never auto-publish private tasks/notes to a shared team calendar:
+      // ensure a personal/local writable calendar exists before committing.
+      const baseStore = resolveTimeblockCalendarId(latestStoreRef.current)
+        ? latestStoreRef.current
+        : ensureLocalCalendar(latestStoreRef.current).store
+      const result = commitApprovedTimeblocks(
+        baseStore,
+        autoTimeblockPlan.proposals,
+        proposalIds,
+        displayTimeZone,
+        mode,
+      )
+      if (result.undoBatch) {
+        setStore(result.store)
+        setAutoTimeblockPlan(prev =>
+          prev ? { ...prev, proposals: result.proposals } : prev,
+        )
+        setLastAcceptedBatch(result.undoBatch)
+        recordUserOperation(
+          'calendar.event.create',
+          `Accepted ${result.undoBatch.createdEventIds.length} auto-timeblock proposal(s)`,
+        )
+      }
+      if (result.conflictedIds.length > 0) {
+        setDraftError(
+          `${result.conflictedIds.length} proposed slot(s) conflicted with a newer calendar event and were skipped — click Propose Plan to refresh open slots.`,
+        )
+      }
+    },
+    [autoTimeblockPlan, displayTimeZone],
+  )
+
+  const handleAcceptTimeblock = useCallback(
+    (proposalId: string) => {
+      handleCommitProposals([proposalId], 'active')
+    },
+    [handleCommitProposals],
+  )
+
+  const handleAcceptAllTimeblocks = useCallback(() => {
+    if (!autoTimeblockPlan) return
+    const pendingIds = autoTimeblockPlan.proposals
+      .filter(p => p.status === 'proposed')
+      .map(p => p.id)
+    handleCommitProposals(pendingIds, 'active')
+  }, [autoTimeblockPlan, handleCommitProposals])
+
+  const handleStageAllTimeblocksAsDrafts = useCallback(() => {
+    if (!autoTimeblockPlan) return
+    const pendingIds = autoTimeblockPlan.proposals
+      .filter(p => p.status === 'proposed')
+      .map(p => p.id)
+    handleCommitProposals(pendingIds, 'draft')
+  }, [autoTimeblockPlan, handleCommitProposals])
+
+  const handleRejectTimeblock = useCallback((proposalId: string) => {
+    setAutoTimeblockPlan(prev =>
+      prev
+        ? {
+            ...prev,
+            proposals: rejectProposedTimeblock(prev.proposals, proposalId),
+          }
+        : prev,
+    )
+  }, [])
+
+  const handleRejectAllTimeblocks = useCallback(() => {
+    setAutoTimeblockPlan(prev =>
+      prev
+        ? {
+            ...prev,
+            proposals: prev.proposals.map(p =>
+              p.status === 'proposed' ? { ...p, status: 'rejected' as const } : p,
+            ),
+          }
+        : prev,
+    )
+  }, [])
+
+  const handleUndoLastTimeblockAccept = useCallback(() => {
+    if (!lastAcceptedBatch) return
+    const result = undoAcceptedTimeblockBatch(
+      latestStoreRef.current,
+      autoTimeblockPlan?.proposals ?? [],
+      lastAcceptedBatch,
+    )
+    setStore(result.store)
+    setAutoTimeblockPlan(prev =>
+      prev ? { ...prev, proposals: result.proposals } : prev,
+    )
+    setLastAcceptedBatch(null)
+    recordUserOperation(
+      'calendar.event.undo',
+      `Undid ${lastAcceptedBatch.createdEventIds.length} accepted timeblock(s)`,
+    )
+  }, [autoTimeblockPlan, lastAcceptedBatch])
+
+  const handleApplyUnschedulableAction = useCallback(
+    (requestId: string, action: UnschedulableQuickAction) => {
+      let nextOverrides = autoTimeblockOverrides
+      let nextCustom = customTimeblockRequests
+
+      if (action.kind === 'shorten') {
+        const existsCustom = customTimeblockRequests.some(r => r.id === requestId)
+        if (existsCustom) {
+          nextCustom = customTimeblockRequests.map(r =>
+            r.id === requestId
+              ? { ...r, durationMinutes: action.suggestedDurationMinutes }
+              : r,
+          )
+        } else {
+          const fromStore = combinedTimeblockRequests.find(r => r.id === requestId)
+          if (fromStore) {
+            setDismissedTaskRequestIds(prev =>
+              prev.includes(requestId) ? prev : [...prev, requestId],
+            )
+            nextCustom = [
+              ...customTimeblockRequests,
+              {
+                ...fromStore,
+                id: `${requestId}_adj`,
+                durationMinutes: action.suggestedDurationMinutes,
+              },
+            ]
+          }
+        }
+        setCustomTimeblockRequests(nextCustom)
+      } else if (action.kind === 'clear-deadline') {
+        const existsCustom = customTimeblockRequests.some(r => r.id === requestId)
+        if (existsCustom) {
+          nextCustom = customTimeblockRequests.map(r =>
+            r.id === requestId ? { ...r, deadline: undefined } : r,
+          )
+        } else {
+          const fromStore = combinedTimeblockRequests.find(r => r.id === requestId)
+          if (fromStore) {
+            setDismissedTaskRequestIds(prev =>
+              prev.includes(requestId) ? prev : [...prev, requestId],
+            )
+            nextCustom = [
+              ...customTimeblockRequests,
+              { ...fromStore, id: `${requestId}_adj`, deadline: undefined },
+            ]
+          }
+        }
+        setCustomTimeblockRequests(nextCustom)
+      } else if (action.kind === 'extend-horizon') {
+        nextOverrides = {
+          ...autoTimeblockOverrides,
+          horizonDays: action.suggestedHorizonDays,
+        }
+        setAutoTimeblockOverrides(nextOverrides)
+      } else if (action.kind === 'disable-lunch') {
+        nextOverrides = {
+          ...autoTimeblockOverrides,
+          lunchBufferEnabled: false,
+        }
+        setAutoTimeblockOverrides(nextOverrides)
+      }
+
+      const startKey = dateKeyInTimeZone(anchorDate, displayTimeZone)
+      const recomputedConfig = DEFAULT_AUTO_TIMEBLOCK_CONFIG(
+        displayTimeZone,
+        startKey,
+        {
+          workingDays: availability.availableDays,
+          workStartMinutes: (availability.availableStartHour ?? 9) * 60,
+          workEndMinutes: (availability.availableEndHour ?? 17) * 60,
+          ...nextOverrides,
+        },
+      )
+      const dismissed = new Set(dismissedTaskRequestIds)
+      if (action.kind === 'shorten' || action.kind === 'clear-deadline') {
+        if (!customTimeblockRequests.some(r => r.id === requestId)) {
+          dismissed.add(requestId)
+        }
+      }
+      const fromStore = openStoreTasksToRequests(
+        latestStoreRef.current.tasks,
+        latestStoreRef.current.events,
+      ).filter(req => !dismissed.has(req.id))
+      const seen = new Set(fromStore.map(r => r.id))
+      const recomputedRequests = [
+        ...fromStore,
+        ...nextCustom.filter(r => !seen.has(r.id)),
+      ]
+      runTimeblockProposalEngine(recomputedRequests, recomputedConfig)
+    },
+    [
+      anchorDate,
+      autoTimeblockOverrides,
+      availability.availableDays,
+      combinedTimeblockRequests,
+      customTimeblockRequests,
+      dismissedTaskRequestIds,
+      displayTimeZone,
+      runTimeblockProposalEngine,
+    ],
+  )
+
+  const pendingTimeblockProposals = useMemo(
+    () => (autoTimeblockPlan?.proposals ?? []).filter(p => p.status === 'proposed'),
+    [autoTimeblockPlan],
+  )
 
   // Told by the page holding this copy: what the person typed in its box. Each does what the matching button does.
   useHeldCommand((command, text) => {
@@ -5478,6 +6040,10 @@ export function PureCalendarShell({
         setMeetingFinderOpen(false)
         return
       }
+      if (autoTimeblockOpen) {
+        setAutoTimeblockOpen(false)
+        return
+      }
       if (calendarPanelOpen) {
         setCalendarPanelOpen(false)
         return
@@ -5502,7 +6068,13 @@ export function PureCalendarShell({
     if (compact && compactIgnoresCommand(command, detailsOpen)) return
 
     // Do not let background grid/navigation shortcuts fire behind an open modal/panel.
-    const modalOpen = detailsOpen || settingsOpen || meetingFinderOpen || schedulingPanelOpen || commandPaletteOpen
+    const modalOpen =
+      detailsOpen ||
+      settingsOpen ||
+      meetingFinderOpen ||
+      schedulingPanelOpen ||
+      commandPaletteOpen ||
+      autoTimeblockOpen
     if (
       modalOpen &&
       command !== 'close-inspector' &&
@@ -5517,6 +6089,7 @@ export function PureCalendarShell({
       if (
         settingsOpen ||
         meetingFinderOpen ||
+        autoTimeblockOpen ||
         calendarPanelOpen ||
         pendingInvite ||
         pendingDraft ||
@@ -5539,6 +6112,12 @@ export function PureCalendarShell({
     event.preventDefault()
 
     if (command === 'new-event') createEvent()
+    if (command === 'quick-add' && !mobile) {
+      quickAddInputRef.current?.focus()
+    }
+    if (command === 'auto-timeblock') {
+      setAutoTimeblockOpen(v => !v)
+    }
     if (command === 'search') {
       setSearchOpen(true)
       searchInputRef.current?.focus()
@@ -6076,6 +6655,85 @@ export function PureCalendarShell({
                       </ProposedSlotBlock>
                     )
                   })}
+                {!mobile &&
+                  pendingTimeblockProposals
+                    .filter(
+                      proposal =>
+                        proposal.dateKey === key &&
+                        !proposalOverlapsLiveEvents(proposal, store, displayTimeZone),
+                    )
+                    .map(proposal => {
+                    const startMin = minutesFromIso(proposal.startsAt, displayTimeZone)
+                    const endMin = Math.max(
+                      startMin + MIN_EVENT_MINUTES,
+                      minutesFromIso(proposal.endsAt, displayTimeZone),
+                    )
+                    return (
+                      <AutoTimeblockGhostBlock
+                        key={`atb-ghost-${proposal.id}`}
+                        data-calendar-event
+                        data-auto-timeblock-ghost={proposal.id}
+                        style={styleForMinuteRange(startMin, endMin)}
+                        title={`Proposed timeblock (${proposal.priority}) — ${proposal.rationale}`}
+                        onPointerDown={e => e.stopPropagation()}
+                        onClick={e => e.stopPropagation()}
+                      >
+                        <strong>Draft · {proposal.title}</strong>
+                        <small>
+                          {formatTime(proposal.startsAt, displayTimeZone)} –{' '}
+                          {formatTime(proposal.endsAt, displayTimeZone)} ·{' '}
+                          {proposal.durationMinutes}m
+                        </small>
+                        {proposal.durationMinutes >= 60 && (
+                          <GhostActionRow>
+                            <GhostMiniBtn
+                              type="button"
+                              $primary
+                              aria-label={`Accept proposed timeblock ${proposal.title}`}
+                              onClick={() => handleAcceptTimeblock(proposal.id)}
+                            >
+                              Accept
+                            </GhostMiniBtn>
+                            <GhostMiniBtn
+                              type="button"
+                              aria-label={`Reject proposed timeblock ${proposal.title}`}
+                              onClick={() => handleRejectTimeblock(proposal.id)}
+                            >
+                              Reject
+                            </GhostMiniBtn>
+                          </GhostActionRow>
+                        )}
+                      </AutoTimeblockGhostBlock>
+                    )
+                  })}
+                {!mobile &&
+                  nlpParsedPreview &&
+                  nlpParsedPreview.date === key &&
+                  (() => {
+                    const startMin = minutesFromIso(
+                      nlpParsedPreview.startsAt,
+                      displayTimeZone,
+                    )
+                    const endMin = Math.max(
+                      startMin + MIN_EVENT_MINUTES,
+                      startMin + nlpParsedPreview.durationMinutes,
+                    )
+                    return (
+                      <NlpQuickAddGhostBlock
+                        data-nlp-grid-ghost
+                        style={styleForMinuteRange(startMin, endMin)}
+                      >
+                        <strong>
+                          {nlpParsedPreview.isFocusBlock ? 'Focus · ' : ''}
+                          {nlpParsedPreview.title}
+                        </strong>
+                        <small>
+                          {formatTime(nlpParsedPreview.startsAt, displayTimeZone)}{' '}
+                          – {formatTime(nlpParsedPreview.endsAt, displayTimeZone)}
+                        </small>
+                      </NlpQuickAddGhostBlock>
+                    )
+                  })()}
                 {layoutTimedItems(
                   visibleEvents.filter(event => {
                     if (event.allDay) return false
@@ -6307,27 +6965,40 @@ export function PureCalendarShell({
                 </Button>
               </RangeControls>
             )}
-            <QuickAddInput
-              style={hideInCompact}
+            <NlpQuickAddBar
               value={quickAddValue}
-              onChange={event => setQuickAddValue(event.target.value)}
-              onKeyDown={event => {
-                if (event.key === 'Enter') {
-                  event.preventDefault()
-                  submitQuickAdd()
-                }
-                if (event.key === 'Escape') {
-                  event.preventDefault()
-                  setQuickAddValue('')
-                  event.currentTarget.blur()
-                }
-              }}
-              placeholder="Quick add: tomorrow 2:30pm Planning review"
-              aria-label="Quick add event"
-              title="Type a time and title, press Enter to create a draft event"
+              onChange={setQuickAddValue}
+              store={store}
+              timeZone={displayTimeZone}
+              inputRef={quickAddInputRef}
+              inputStyle={hideInCompact}
+              hidePreview={compact || mobile}
+              onParsedChange={setNlpParsedPreview}
+              onAddEvent={commitParsedNlpEvent}
             />
             {!compact && (
               <>
+                <Button
+                  size="sm"
+                  variant={autoTimeblockOpen ? 'primary' : 'subtle'}
+                  onClick={() => {
+                    const opening = !autoTimeblockOpen
+                    setAutoTimeblockOpen(opening)
+                    if (opening && !autoTimeblockPlan) {
+                      runTimeblockProposalEngine(
+                        combinedTimeblockRequests,
+                        effectiveTimeblockConfig,
+                      )
+                    }
+                  }}
+                  title="Proposal-first Auto-Timeblocking & Focus Defense (B)"
+                  data-auto-timeblock-trigger
+                >
+                  Auto-Timeblock
+                  {pendingTimeblockProposals.length > 0
+                    ? ` (${pendingTimeblockProposals.length})`
+                    : ''}
+                </Button>
                 <Button
                   size="sm"
                   variant={shareMode ? 'primary' : 'subtle'}
@@ -6877,6 +7548,58 @@ export function PureCalendarShell({
         />
       )}
 
+      {!compact && autoTimeblockOpen && (
+        <AutoTimeblockPanel
+          open={autoTimeblockOpen}
+          timeZone={displayTimeZone}
+          config={effectiveTimeblockConfig}
+          requests={combinedTimeblockRequests}
+          plan={autoTimeblockPlan}
+          lastAcceptedBatch={lastAcceptedBatch}
+          crossAppCandidateCount={crossAppCandidates.length}
+          onUpdateConfig={patch => {
+            const nextOverrides = { ...autoTimeblockOverrides, ...patch }
+            setAutoTimeblockOverrides(nextOverrides)
+            const startKey = dateKeyInTimeZone(anchorDate, displayTimeZone)
+            const nextConfig = DEFAULT_AUTO_TIMEBLOCK_CONFIG(
+              displayTimeZone,
+              startKey,
+              {
+                workingDays: availability.availableDays,
+                workStartMinutes: (availability.availableStartHour ?? 9) * 60,
+                workEndMinutes: (availability.availableEndHour ?? 17) * 60,
+                ...nextOverrides,
+              },
+            )
+            runTimeblockProposalEngine(combinedTimeblockRequests, nextConfig)
+          }}
+          onAddRequest={req => {
+            handleAddTimeblockRequest(req)
+            runTimeblockProposalEngine(
+              [...combinedTimeblockRequests, req],
+              effectiveTimeblockConfig,
+            )
+          }}
+          onRemoveRequest={reqId => {
+            handleRemoveTimeblockRequest(reqId)
+            runTimeblockProposalEngine(
+              combinedTimeblockRequests.filter(r => r.id !== reqId),
+              effectiveTimeblockConfig,
+            )
+          }}
+          onImportCrossApp={handleImportCrossAppProposals}
+          onGeneratePlan={handleGenerateTimeblockPlan}
+          onAcceptBlock={handleAcceptTimeblock}
+          onAcceptAll={handleAcceptAllTimeblocks}
+          onStageAllAsDrafts={handleStageAllTimeblocksAsDrafts}
+          onRejectBlock={handleRejectTimeblock}
+          onRejectAll={handleRejectAllTimeblocks}
+          onUndoLastAccept={handleUndoLastTimeblockAccept}
+          onApplyUnschedulableAction={handleApplyUnschedulableAction}
+          onClose={() => setAutoTimeblockOpen(false)}
+        />
+      )}
+
       <CommandPalette
         open={!compact && commandPaletteOpen}
         links={scheduling.links}
@@ -6885,6 +7608,16 @@ export function PureCalendarShell({
         onChangeView={changeView}
         onGoToday={() => setAnchorDate(new Date())}
         onNewEvent={createEvent}
+        onFocusQuickAdd={() => quickAddInputRef.current?.focus()}
+        onOpenAutoTimeblock={() => {
+          setAutoTimeblockOpen(true)
+          if (!autoTimeblockPlan) {
+            runTimeblockProposalEngine(
+              combinedTimeblockRequests,
+              effectiveTimeblockConfig,
+            )
+          }
+        }}
         onToggleShareAvailability={() => setShareMode(v => !v)}
         onOpenTimeFinder={() => setMeetingFinderOpen(true)}
         onOpenSchedulingStudio={() => setSchedulingPanelOpen(true)}

@@ -4,6 +4,8 @@ import { calendarCommandForKey } from './calendarCommands'
 describe('PureCalendar commands', () => {
   it('resolves shortcut keys', () => {
     expect(calendarCommandForKey('N')).toBe('new-event')
+    expect(calendarCommandForKey('Q')).toBe('quick-add')
+    expect(calendarCommandForKey('B')).toBe('auto-timeblock')
     expect(calendarCommandForKey('/')).toBe('search')
     expect(calendarCommandForKey('T')).toBe('today')
     expect(calendarCommandForKey('ArrowLeft')).toBe('previous-range')
