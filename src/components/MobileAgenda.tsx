@@ -3,9 +3,9 @@ import { styled } from 'styled-components'
 import { PlatformIcon } from '@purescience/platform-ui/components/chrome/PlatformIcon'
 import { EventSurfaceTitle } from './EventSurfaceTitle'
 import { eventRefs } from '../lib/agentRefs'
-import { formatTimeInTimeZone, isDraftEvent } from '../lib/calendarModel'
+import { isDraftEvent } from '../lib/calendarModel'
 import { compactAgendaItems, compactDayHeading, type CompactAgendaDay } from '../lib/compactAgenda'
-import { mobileEventBadge } from '../lib/mobileLayout'
+import { mobileAgendaCardTime, mobileEventBadge } from '../lib/mobileLayout'
 import type { CalendarEvent, CalendarTask } from '../types'
 
 /** The phone agenda: days in order, each a sticky heading over full-width event cards. */
@@ -52,7 +52,7 @@ const Quiet = styled.p`
 
 const Card = styled.button`
   display: grid;
-  grid-template-columns: 4px 64px minmax(0, 1fr);
+  grid-template-columns: 4px 76px minmax(0, 1fr);
   column-gap: 10px;
   align-items: stretch;
   box-sizing: border-box;
@@ -137,19 +137,6 @@ const BadgeLine = styled.span`
   }
 `
 
-function cardTime(
-  event: CalendarEvent,
-  day: CompactAgendaDay,
-  timeZone: string,
-): { first: string; second: string | null } {
-  const startedBefore = Date.parse(event.startsAt) < Date.parse(day.start)
-  const endsAfter = Date.parse(event.endsAt) > Date.parse(day.end)
-  if (event.allDay || (startedBefore && endsAfter)) return { first: 'All day', second: null }
-  const end = formatTimeInTimeZone(event.endsAt, timeZone)
-  if (startedBefore) return { first: 'Until', second: end }
-  return { first: formatTimeInTimeZone(event.startsAt, timeZone), second: end }
-}
-
 export function MobileAgenda({
   days,
   events,
@@ -179,7 +166,7 @@ export function MobileAgenda({
         const heading = compactDayHeading(day, now, timeZone)
         const items = compactAgendaItems(day, events, tasks, timeZone)
         return (
-          <Day key={day.key} aria-label={`${heading.title}, ${heading.date}`}>
+          <Day key={day.key} data-day-key={day.key} aria-label={`${heading.title}, ${heading.date}`}>
             <DayHead $today={heading.today}>
               {heading.title}
               <span>{heading.date}</span>
@@ -203,7 +190,7 @@ export function MobileAgenda({
                 )
               }
               const { event } = item
-              const time = cardTime(event, day, timeZone)
+              const time = mobileAgendaCardTime(event, day, timeZone)
               const badge = mobileEventBadge(event)
               const draft = isDraftEvent(event)
               return (

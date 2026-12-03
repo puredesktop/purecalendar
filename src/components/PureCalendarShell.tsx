@@ -2,11 +2,17 @@ import { AppSettingsPages, useAppSettings } from '@purescience/platform-bridge/c
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { CSSProperties } from 'react'
 import { styled } from 'styled-components'
-import { ChevronLeft, ChevronRight, Plus, X } from 'lucide-react'
+import { ChevronLeft, ChevronRight, Layers, Plus, X } from 'lucide-react'
 import { CompactAgenda } from './CompactAgenda'
 import { MobileAgenda } from './MobileAgenda'
 import { useMobileLayout } from '../hooks/useMobileLayout'
-import { MOBILE_AGENDA_DAYS, MOBILE_DEFAULT_VIEW, MOBILE_VIEWS, effectiveCalendarView } from '../lib/mobileLayout'
+import {
+  MOBILE_AGENDA_DAYS,
+  MOBILE_DEFAULT_VIEW,
+  MOBILE_VIEWS,
+  effectiveCalendarView,
+  shiftAgendaAnchor,
+} from '../lib/mobileLayout'
 import { EventSurfaceTitle } from './EventSurfaceTitle'
 import {
   bridge,
@@ -2990,6 +2996,7 @@ export function PureCalendarShell({
   // the form. A brand-new event (no title yet) opens straight into edit.
   const [eventEditing, setEventEditing] = useState(false)
   const [calendarPanelOpen, setCalendarPanelOpen] = useState(false)
+  const hiddenCalendarCount = store.calendars.filter(calendar => !calendar.visible).length
   const appSettings = useAppSettings()
   const settingsOpen = appSettings.isOpen
   const setSettingsOpen = useCallback((open: boolean) => open ? appSettings.open() : appSettings.close(), [appSettings.open, appSettings.close])
@@ -3147,9 +3154,10 @@ export function PureCalendarShell({
       : null
   const timeFormat: '12h' | '24h' = store.settings.timeFormat === '24h' ? '24h' : '12h'
   const pinnedTimeZones = store.settings.pinnedTimeZones ?? []
+  // On a phone the grid keeps only its primary hour axis: five desk-pinned rails would crush Week columns to slivers.
   const gridSecondaryZones = useMemo(
-    () => pinnedTimeZones.filter(z => z.showOnGrid && z.timeZone !== displayTimeZone),
-    [pinnedTimeZones, displayTimeZone],
+    () => (mobile ? [] : pinnedTimeZones.filter(z => z.showOnGrid && z.timeZone !== displayTimeZone)),
+    [mobile, pinnedTimeZones, displayTimeZone],
   )
   const showLeftRail = store.settings.showLeftRail ?? false
   const [schedulingPanelOpen, setSchedulingPanelOpen] = useState(false)
@@ -3790,10 +3798,18 @@ export function PureCalendarShell({
 
   const compactFirstDay = compactDays[0]?.key
   useEffect(() => {
-    if (!compact) return
+    if (!compact && !mobileAgenda) return
     const viewport = calendarViewportRef.current
     if (viewport) viewport.scrollTop = 0
-  }, [compact, compactFirstDay])
+  }, [compact, compactFirstDay, mobileAgenda])
+
+  // Today on the phone: back to now and to the top of the agenda, even when the first day shown is already today.
+  const goToToday = (): void => {
+    setAnchorDate(new Date())
+    if (!mobileAgenda && !compact) return
+    const viewport = calendarViewportRef.current
+    if (viewport) viewport.scrollTop = 0
+  }
 
   // Reset armed calendar removal state whenever the calendars drawer closes.
   useEffect(() => {
@@ -3991,11 +4007,14 @@ export function PureCalendarShell({
     // day view, a month in month view, otherwise a week. Previously it always
     // moved 7 days, so Day view jumped a week and Month view only advanced a
     // month after crossing a week boundary.
+    // The agendas step whole display-zone days, so a device DST change never skips or repeats one.
+    if (compact || mobileAgenda) {
+      setAnchorDate(current => shiftAgendaAnchor(current, direction, displayTimeZone))
+      return
+    }
     setAnchorDate(current => {
       const next = new Date(current)
-      if (compact || mobileAgenda) {
-        next.setDate(next.getDate() + direction * 7)
-      } else if (view === 'day') {
+      if (view === 'day') {
         next.setDate(next.getDate() + direction)
       } else if (view === 'threeDay') {
         next.setDate(next.getDate() + direction * 3)
@@ -5729,13 +5748,28 @@ export function PureCalendarShell({
                     role="dialog"
                     aria-label={`All items on ${dayLabel(day, displayTimeZone)}`}
                     onClick={click => click.stopPropagation()}
+                    // On a phone the day cell clips (overflow: hidden), so the list rises as a fixed bottom sheet
+                    // above the view switch where every item is readable and tappable.
+                    {...(mobile ? { 'data-mobile-overflow-sheet': '' } : {})}
                     style={{
-                      position: 'absolute',
-                      top: 28,
-                      left: 4,
-                      right: 4,
-                      zIndex: 30,
-                      maxHeight: 240,
+                      ...(mobile
+                        ? {
+                            position: 'fixed' as const,
+                            left: 12,
+                            right: 12,
+                            bottom: 68,
+                            zIndex: 60,
+                            maxHeight: '55dvh',
+                            fontSize: 13,
+                          }
+                        : {
+                            position: 'absolute' as const,
+                            top: 28,
+                            left: 4,
+                            right: 4,
+                            zIndex: 30,
+                            maxHeight: 240,
+                          }),
                       overflowY: 'auto',
                       padding: 8,
                       borderRadius: 'var(--platform-radius-sm)',
@@ -6213,7 +6247,7 @@ export function PureCalendarShell({
             >
               <PlatformIcon icon={ChevronLeft} size={20} strokeWidth={1.75} />
             </MobileBarButton>
-            <MobileBarButton type="button" onClick={() => setAnchorDate(new Date())}>
+            <MobileBarButton type="button" onClick={goToToday}>
               Today
             </MobileBarButton>
             <MobileBarButton
@@ -6223,6 +6257,18 @@ export function PureCalendarShell({
               onClick={() => shiftRange(1)}
             >
               <PlatformIcon icon={ChevronRight} size={20} strokeWidth={1.75} />
+            </MobileBarButton>
+            <MobileBarButton
+              type="button"
+              aria-label="Calendars"
+              aria-expanded={calendarPanelOpen}
+              title={
+                hiddenCalendarCount > 0 ? `Calendars (${hiddenCalendarCount} hidden)` : 'Calendars'
+              }
+              data-mobile-calendars
+              onClick={() => setCalendarPanelOpen(open => !open)}
+            >
+              <PlatformIcon icon={Layers} size={20} strokeWidth={1.75} />
             </MobileBarButton>
             <MobileNewButton type="button" aria-label="New event" title="New event" onClick={createEvent}>
               <PlatformIcon icon={Plus} size={18} strokeWidth={2} />
