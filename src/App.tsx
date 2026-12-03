@@ -5,6 +5,7 @@ import { usePlatformBridge } from '@purescience/platform-ui/bridge/react/usePlat
 import { usePlatformViewportResource } from '@purescience/platform-ui/bridge/react/usePlatformViewportResource'
 import { PureCalendarShell } from './components/PureCalendarShell'
 import { useCompactInRoom } from './hooks/useCompactInRoom'
+import { useMobileLayout } from './hooks/useMobileLayout'
 import { useAppAgentTools } from './hooks/useAppAgentTools'
 import { usePureCalendarBoot } from './hooks/usePureCalendarBoot'
 import { setAgentStore } from './agents/handlers'
@@ -20,6 +21,11 @@ export function App(): React.ReactElement {
   const standalone = isStandaloneDevMode()
   // held in a page: the held look's styles hang off this attribute and nothing else
   const compactFrame = useCompactInRoom() ? { 'data-compact-room': '' } : undefined
+  // On a phone (embedded in PureMobile, or a window 640px or narrower) the calendar's own bar is the only bar.
+  const { embed, mobile } = useMobileLayout()
+  const mobileFrame = mobile
+    ? { hideWordmark: true, 'data-mobile-layout': '', ...(embed ? { 'data-embed': 'mobile' } : {}) }
+    : undefined
   const appReady = ready || standalone
   const { store, calendarProvider, notice, bootError, retryBoot } =
     usePureCalendarBoot(appReady)
@@ -75,7 +81,7 @@ export function App(): React.ReactElement {
   }
 
   return (
-    <AppFrame {...compactFrame}>
+    <AppFrame {...compactFrame} {...mobileFrame}>
       <PureCalendarShell
         initialStore={store}
         calendarProvider={calendarProvider}

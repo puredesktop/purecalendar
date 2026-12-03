@@ -2,8 +2,17 @@ import { AppSettingsPages, useAppSettings } from '@purescience/platform-bridge/c
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { CSSProperties } from 'react'
 import { styled } from 'styled-components'
-import { ChevronLeft, ChevronRight, X } from 'lucide-react'
+import { ChevronLeft, ChevronRight, Layers, Plus, X } from 'lucide-react'
 import { CompactAgenda } from './CompactAgenda'
+import { MobileAgenda } from './MobileAgenda'
+import { useMobileLayout } from '../hooks/useMobileLayout'
+import {
+  MOBILE_AGENDA_DAYS,
+  MOBILE_DEFAULT_VIEW,
+  MOBILE_VIEWS,
+  effectiveCalendarView,
+  shiftAgendaAnchor,
+} from '../lib/mobileLayout'
 import { EventSurfaceTitle } from './EventSurfaceTitle'
 import {
   bridge,
@@ -469,6 +478,12 @@ const Root = styled.div`
     position: relative;
   }
 
+  /* The phone layout: a slimmer hour gutter so seven days fit 390px, and nothing wider than the window. */
+  &[data-mobile-layout] {
+    --calendar-time-gutter-width: 48px;
+    max-width: 100vw;
+  }
+
   && [role='group'][aria-label='Calendar view'] {
     border-color: var(--calendar-grid-line);
     background: var(--calendar-surface);
@@ -516,6 +531,170 @@ const Main = styled.main`
   background: var(--calendar-bg);
 `
 
+/* ── The phone layout: one 48px bar on top, the view switch at the foot, events in a bottom sheet ── */
+
+/** The only chrome on a phone: range title, Prev / Today / Next, New. 48px tall, never wraps. */
+const MobileBar = styled.header`
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 4px;
+  box-sizing: border-box;
+  height: 48px;
+  min-width: 0;
+  padding: 2px 8px 2px 12px;
+  border-bottom: 1px solid var(--pure-chrome-line);
+  background: var(--pure-chrome-bar);
+  color: var(--calendar-ink);
+`
+
+const MobileBarTitle = styled.h1`
+  flex: 1 1 auto;
+  min-width: 0;
+  margin: 0;
+  overflow: hidden;
+  font-size: 16px;
+  font-weight: 600;
+  line-height: 1.2;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+
+  span {
+    color: var(--platform-colors-text-secondary);
+    font-weight: 500;
+  }
+`
+
+const mobileTap = `
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  box-sizing: border-box;
+  min-width: 44px;
+  height: 44px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 6px;
+  font: inherit;
+  font-size: 14px;
+  font-weight: 600;
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+
+  &:focus-visible {
+    outline: 2px solid var(--platform-colors-focus);
+    outline-offset: -2px;
+  }
+`
+
+const MobileBarButton = styled.button`
+  ${mobileTap}
+  background: transparent;
+  color: var(--calendar-ink);
+
+  &:active {
+    background: var(--calendar-surface-muted);
+  }
+`
+
+const MobileNewButton = styled.button`
+  ${mobileTap}
+  margin-left: 2px;
+  padding: 0 12px;
+  background: var(--calendar-accent-fill);
+  color: var(--platform-colors-text-on-accent);
+
+  &:active {
+    filter: brightness(0.92);
+  }
+
+  @media (max-width: 359px) {
+    padding: 0;
+
+    span {
+      display: none;
+    }
+  }
+`
+
+/** Agenda / Day / Week / Month, one tap each, at the foot where a thumb is. Same weight on every option: no jump. */
+const MobileViewSwitch = styled.div`
+  display: grid;
+  flex: none;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 4px;
+  box-sizing: border-box;
+  min-width: 0;
+  padding: 4px 8px calc(4px + env(safe-area-inset-bottom, 0px));
+  border-top: 1px solid var(--pure-chrome-line);
+  background: var(--pure-chrome-bar);
+`
+
+const MobileViewOption = styled.button`
+  ${mobileTap}
+  min-width: 0;
+  padding: 0 4px;
+  background: transparent;
+  color: var(--platform-colors-text-secondary);
+  font-size: 13px;
+  font-weight: 600;
+
+  &[aria-pressed='true'] {
+    background: var(--p-chosen, var(--calendar-surface-muted));
+    box-shadow: var(--p-chosen-edge, inset 0 0 0 1px var(--calendar-grid-line));
+    color: var(--calendar-ink);
+  }
+`
+
+/** The event sheet's foot: Edit, Delete and Close, each a full 44px. */
+const MobileSheetActions = styled.div`
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  box-sizing: border-box;
+  padding: 10px 16px calc(10px + env(safe-area-inset-bottom, 0px));
+  border-top: 1px solid var(--platform-colors-border);
+  background: var(--platform-colors-surface, Canvas);
+
+  > * {
+    flex: 1 1 0;
+  }
+
+  select {
+    flex: 1 1 100%;
+    min-height: 44px;
+    font-size: 16px;
+  }
+`
+
+const MobileSheetButton = styled.button<{ $tone?: 'primary' | 'danger' }>`
+  ${mobileTap}
+  min-width: 0;
+  border: 1px solid
+    ${({ $tone }) =>
+      $tone === 'primary'
+        ? 'var(--calendar-accent-fill)'
+        : $tone === 'danger'
+          ? 'var(--calendar-danger)'
+          : 'var(--platform-colors-border)'};
+  background: ${({ $tone }) =>
+    $tone === 'primary' ? 'var(--calendar-accent-fill)' : 'var(--platform-colors-surface, Canvas)'};
+  color: ${({ $tone }) =>
+    $tone === 'primary'
+      ? 'var(--platform-colors-text-on-accent)'
+      : $tone === 'danger'
+        ? 'var(--calendar-danger)'
+        : 'var(--calendar-ink)'};
+
+  &:disabled {
+    opacity: 0.5;
+    cursor: default;
+  }
+`
+
 const DetailsOverlayBackdrop = styled.div`
   position: fixed;
   inset: 0;
@@ -528,6 +707,14 @@ const DetailsOverlayBackdrop = styled.div`
 
   @media (max-width: 768px) {
     padding: 12px;
+  }
+
+  /* The phone: a bottom sheet, full width, rising from the foot. */
+  &[data-mobile-sheet] {
+    display: flex;
+    flex-direction: column;
+    justify-content: flex-end;
+    padding: 0;
   }
 `
 
@@ -551,6 +738,57 @@ const DetailsOverlay = styled.section`
   @media (max-width: 768px) {
     width: calc(100vw - 24px);
     max-height: calc(100dvh - 24px);
+  }
+
+  &&[data-mobile-sheet] {
+    grid-template-rows: auto minmax(0, 1fr) auto;
+    box-sizing: border-box;
+    width: 100%;
+    max-width: 100%;
+    max-height: calc(100dvh - 24px);
+    border-width: 1px 0 0;
+    border-radius: 12px 12px 0 0;
+    background: var(--platform-colors-surface, Canvas);
+    backdrop-filter: none;
+    box-shadow: 0 -8px 32px rgb(0 0 0 / 0.22);
+  }
+
+  /* The grab handle: says "sheet" at a glance. */
+  &&[data-mobile-sheet]::before {
+    content: '';
+    position: absolute;
+    top: 6px;
+    left: 50%;
+    width: 36px;
+    height: 4px;
+    margin-left: -18px;
+    border-radius: 2px;
+    background: var(--platform-colors-border-strong, var(--platform-colors-border));
+  }
+  &&[data-mobile-sheet] {
+    position: relative;
+  }
+
+  &[data-mobile-sheet] > :first-child {
+    gap: 8px;
+    padding: 18px 8px 8px 16px;
+  }
+  &[data-mobile-sheet] > :first-child h1 {
+    overflow: hidden;
+    font-size: 17px;
+    line-height: 1.3;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  &[data-mobile-sheet] > :first-child button {
+    min-width: 44px;
+    height: 44px;
+  }
+  &[data-mobile-sheet] > :nth-child(2) {
+    padding: 12px 16px 16px;
+  }
+  &[data-mobile-sheet] > :nth-child(2) > div {
+    padding: 0;
   }
 `
 
@@ -1437,12 +1675,13 @@ const CalendarRow = styled.button.attrs(chrome('list-row'))<{ $active?: boolean 
   }
 `
 
-const TimeGrid = styled.div<{ $days: number; $timelineHeight: number; $gutterWidth?: number }>`
+/* $mobile: the phone layout fits every column into the window (390px holds seven), so nothing scrolls sideways. */
+const TimeGrid = styled.div<{ $days: number; $timelineHeight: number; $gutterWidth?: number; $mobile?: boolean }>`
   display: grid;
   grid-template-columns: ${({ $gutterWidth }) =>
       $gutterWidth ? `${$gutterWidth}px` : 'var(--calendar-time-gutter-width)'} repeat(
       ${({ $days }) => $days},
-      minmax(156px, 1fr)
+      minmax(${({ $mobile }) => ($mobile ? 0 : 156)}px, 1fr)
     );
   grid-template-rows: auto auto minmax(
       ${({ $timelineHeight }) => $timelineHeight}px,
@@ -1452,10 +1691,10 @@ const TimeGrid = styled.div<{ $days: number; $timelineHeight: number; $gutterWid
   gap: 0;
   width: 100%;
   min-height: 100%;
-  min-width: calc(
-    ${({ $gutterWidth }) =>
-      $gutterWidth ? `${$gutterWidth}px` : 'var(--calendar-time-gutter-width)'} + ${({ $days }) => $days * 156}px
-  );
+  min-width: ${({ $mobile, $gutterWidth, $days }) =>
+    $mobile
+      ? '0'
+      : `calc(${$gutterWidth ? `${$gutterWidth}px` : 'var(--calendar-time-gutter-width)'} + ${$days * 156}px)`};
 `
 
 const ProposedSlotBlock = styled.button`
@@ -1493,15 +1732,23 @@ const TravelBanner = styled.div`
   font-size: 12.5px;
 `
 
-const MonthGrid = styled.div`
+const MonthGrid = styled.div<{ $mobile?: boolean }>`
   display: grid;
-  grid-template-columns: repeat(7, minmax(140px, 1fr));
-  grid-template-rows: auto repeat(6, minmax(118px, 1fr));
+  grid-template-columns: repeat(7, minmax(${({ $mobile }) => ($mobile ? 0 : 140)}px, 1fr));
+  grid-template-rows: auto repeat(6, minmax(${({ $mobile }) => ($mobile ? 72 : 118)}px, 1fr));
   flex: 1;
   gap: 0;
   width: 100%;
-  min-width: 980px;
+  min-width: ${({ $mobile }) => ($mobile ? 0 : 980)}px;
   min-height: 100%;
+
+  ${({ $mobile }) =>
+    $mobile
+      ? `
+    > * { min-width: 0; overflow: hidden; }
+    font-size: 11px;
+  `
+      : ''}
 `
 
 const MonthWeekday = styled.div`
@@ -2722,9 +2969,16 @@ export function PureCalendarShell({
   useEffect(() => {
     if (nothingEditable) setStore(current => ensureLocalCalendar(current).store)
   }, [nothingEditable])
-  const [view, setView] = useState<CalendarView>(
+  const [savedView, setSavedView] = useState<CalendarView>(
     initialStore.settings.viewMode ?? 'week',
   )
+  // The phone layout (?embed=mobile, or 640px or narrower) opens on the agenda and keeps its own view: switching
+  // there never rewrites the desk's saved Week/Month.
+  const { embed: mobileEmbed, mobile } = useMobileLayout()
+  const [mobileView, setMobileView] = useState<CalendarView>(MOBILE_DEFAULT_VIEW)
+  const view = effectiveCalendarView(mobile, savedView, mobileView)
+  const mobileAgenda = mobile && view === 'agenda'
+  const hideOnMobile = mobile ? ({ display: 'none' } as const) : undefined
   const [anchorDate, setAnchorDate] = useState(new Date())
   const [selectedEventId, setSelectedEventId] = useState<string | null>(
     store.events[0]?.id ?? null,
@@ -2742,6 +2996,7 @@ export function PureCalendarShell({
   // the form. A brand-new event (no title yet) opens straight into edit.
   const [eventEditing, setEventEditing] = useState(false)
   const [calendarPanelOpen, setCalendarPanelOpen] = useState(false)
+  const hiddenCalendarCount = store.calendars.filter(calendar => !calendar.visible).length
   const appSettings = useAppSettings()
   const settingsOpen = appSettings.isOpen
   const setSettingsOpen = useCallback((open: boolean) => open ? appSettings.open() : appSettings.close(), [appSettings.open, appSettings.close])
@@ -2899,9 +3154,10 @@ export function PureCalendarShell({
       : null
   const timeFormat: '12h' | '24h' = store.settings.timeFormat === '24h' ? '24h' : '12h'
   const pinnedTimeZones = store.settings.pinnedTimeZones ?? []
+  // On a phone the grid keeps only its primary hour axis: five desk-pinned rails would crush Week columns to slivers.
   const gridSecondaryZones = useMemo(
-    () => pinnedTimeZones.filter(z => z.showOnGrid && z.timeZone !== displayTimeZone),
-    [pinnedTimeZones, displayTimeZone],
+    () => (mobile ? [] : pinnedTimeZones.filter(z => z.showOnGrid && z.timeZone !== displayTimeZone)),
+    [mobile, pinnedTimeZones, displayTimeZone],
   )
   const showLeftRail = store.settings.showLeftRail ?? false
   const [schedulingPanelOpen, setSchedulingPanelOpen] = useState(false)
@@ -3122,8 +3378,13 @@ export function PureCalendarShell({
   )
 
   const compactDays = useMemo(
-    () => (compact ? compactAgendaDays(anchorDate, displayTimeZone) : []),
-    [anchorDate, compact, displayTimeZone],
+    () =>
+      compact
+        ? compactAgendaDays(anchorDate, displayTimeZone)
+        : mobileAgenda
+          ? compactAgendaDays(anchorDate, displayTimeZone, MOBILE_AGENDA_DAYS)
+          : [],
+    [anchorDate, compact, displayTimeZone, mobileAgenda],
   )
   const threeDayDays = useMemo(() => {
     const startKey = dateKeyInTimeZone(anchorDate, displayTimeZone)
@@ -3133,7 +3394,7 @@ export function PureCalendarShell({
     })
   }, [anchorDate, displayTimeZone])
   const range = useMemo(() => {
-    if (compact) return compactAgendaRange(compactDays)
+    if (compact || mobileAgenda) return compactAgendaRange(compactDays)
     const wk = weekRange(anchorDate, displayTimeZone)
     if (view !== 'threeDay') return wk
     const first = startOfDayIso(threeDayDays[0] ?? anchorDate, displayTimeZone)
@@ -3142,7 +3403,7 @@ export function PureCalendarShell({
       start: first < wk.start ? first : wk.start,
       end: last > wk.end ? last : wk.end,
     }
-  }, [anchorDate, compact, compactDays, displayTimeZone, threeDayDays, view])
+  }, [anchorDate, compact, compactDays, displayTimeZone, mobileAgenda, threeDayDays, view])
   const visibleEvents = useMemo(
     () => visibleCalendarEvents(store, range.start, range.end),
     [range.end, range.start, store],
@@ -3203,7 +3464,7 @@ export function PureCalendarShell({
     const key = addDaysToDateKey(rangeStartKey, index)
     return new Date(instantFromZonedWallTime(key, 12, 0, displayTimeZone))
   })
-  const headerRange = compact
+  const headerRange = compact || mobileAgenda
     ? compactAgendaTitle(compactDays, displayTimeZone)
     : calendarRangeTitle(view, anchorDate, view === 'threeDay' ? threeDayDays : days, displayTimeZone)
   const searchResults = useMemo(
@@ -3537,10 +3798,18 @@ export function PureCalendarShell({
 
   const compactFirstDay = compactDays[0]?.key
   useEffect(() => {
-    if (!compact) return
+    if (!compact && !mobileAgenda) return
     const viewport = calendarViewportRef.current
     if (viewport) viewport.scrollTop = 0
-  }, [compact, compactFirstDay])
+  }, [compact, compactFirstDay, mobileAgenda])
+
+  // Today on the phone: back to now and to the top of the agenda, even when the first day shown is already today.
+  const goToToday = (): void => {
+    setAnchorDate(new Date())
+    if (!mobileAgenda && !compact) return
+    const viewport = calendarViewportRef.current
+    if (viewport) viewport.scrollTop = 0
+  }
 
   // Reset armed calendar removal state whenever the calendars drawer closes.
   useEffect(() => {
@@ -3738,11 +4007,14 @@ export function PureCalendarShell({
     // day view, a month in month view, otherwise a week. Previously it always
     // moved 7 days, so Day view jumped a week and Month view only advanced a
     // month after crossing a week boundary.
+    // The agendas step whole display-zone days, so a device DST change never skips or repeats one.
+    if (compact || mobileAgenda) {
+      setAnchorDate(current => shiftAgendaAnchor(current, direction, displayTimeZone))
+      return
+    }
     setAnchorDate(current => {
       const next = new Date(current)
-      if (compact) {
-        next.setDate(next.getDate() + direction * 7)
-      } else if (view === 'day') {
+      if (view === 'day') {
         next.setDate(next.getDate() + direction)
       } else if (view === 'threeDay') {
         next.setDate(next.getDate() + direction * 3)
@@ -4449,7 +4721,12 @@ export function PureCalendarShell({
   }
 
   const changeView = (nextView: CalendarView): void => {
-    setView(nextView)
+    if (mobile) {
+      // The phone's own choice: the desk's saved view stays as it was.
+      setMobileView(nextView)
+      return
+    }
+    setSavedView(nextView)
     // Persistence rides on the store.settings effect — no per-handler merge.
     setStore(current => ({
       ...current,
@@ -5245,7 +5522,8 @@ export function PureCalendarShell({
         pendingDraft ||
         selectedTask ||
         !selectedEvent ||
-        selectedEventReadOnly
+        selectedEventReadOnly ||
+        (mobileAgenda && !detailsOpen)
       ) {
         return
       }
@@ -5352,7 +5630,7 @@ export function PureCalendarShell({
       const today = new Date()
       const MONTH_CELL_LIMIT = 3
       return (
-        <MonthGrid>
+        <MonthGrid $mobile={mobile}>
           {weekdayLabels.map((label, idx) => (
             <MonthWeekday key={`${idx}-${label}`}>{label}</MonthWeekday>
           ))}
@@ -5471,13 +5749,28 @@ export function PureCalendarShell({
                     role="dialog"
                     aria-label={`All items on ${dayLabel(day, displayTimeZone)}`}
                     onClick={click => click.stopPropagation()}
+                    // On a phone the day cell clips (overflow: hidden), so the list rises as a fixed bottom sheet
+                    // above the view switch where every item is readable and tappable.
+                    {...(mobile ? { 'data-mobile-overflow-sheet': '' } : {})}
                     style={{
-                      position: 'absolute',
-                      top: 28,
-                      left: 4,
-                      right: 4,
-                      zIndex: 30,
-                      maxHeight: 240,
+                      ...(mobile
+                        ? {
+                            position: 'fixed' as const,
+                            left: 12,
+                            right: 12,
+                            bottom: 68,
+                            zIndex: 60,
+                            maxHeight: '55dvh',
+                            fontSize: 13,
+                          }
+                        : {
+                            position: 'absolute' as const,
+                            top: 28,
+                            left: 4,
+                            right: 4,
+                            zIndex: 30,
+                            maxHeight: 240,
+                          }),
                       overflowY: 'auto',
                       padding: 8,
                       borderRadius: 'var(--platform-radius-sm)',
@@ -5574,7 +5867,7 @@ export function PureCalendarShell({
     const gutterWidth = gridSecondaryZones.length > 0 ? totalTimeRailWidth(gridSecondaryZones.length) : undefined
 
     return (
-      <TimeGrid $days={displayDays.length} $timelineHeight={timelineHeight} $gutterWidth={gutterWidth}>
+      <TimeGrid $days={displayDays.length} $timelineHeight={timelineHeight} $gutterWidth={gutterWidth} $mobile={mobile}>
         {gridSecondaryZones.length > 0 ? (
           <MultiZoneHeaderSpacer
             primaryTimeZone={displayTimeZone}
@@ -5905,8 +6198,13 @@ export function PureCalendarShell({
   }
 
   return (
-    <Root data-app="calendar" {...(compact ? { 'data-compact-in-room': '' } : {})}>
-      {!compact && showLeftRail && (
+    <Root
+      data-app="calendar"
+      {...(compact ? { 'data-compact-in-room': '' } : {})}
+      {...(mobile ? { 'data-mobile-layout': '' } : {})}
+      {...(mobileEmbed ? { 'data-embed': 'mobile' } : {})}
+    >
+      {!compact && !mobile && showLeftRail && (
         <DeskLeftRail
           anchorDate={anchorDate}
           now={now}
@@ -5937,7 +6235,57 @@ export function PureCalendarShell({
         />
       )}
       <Main>
-        <Header style={compact ? { alignItems: 'center', flexWrap: 'wrap' } : undefined}>
+        {mobile && (
+          <MobileBar aria-label="Calendar">
+            <MobileBarTitle title={`${headerRange.title} ${headerRange.year}`}>
+              {headerRange.title} <span>{headerRange.year}</span>
+            </MobileBarTitle>
+            <MobileBarButton
+              type="button"
+              aria-label="Previous"
+              title="Previous"
+              onClick={() => shiftRange(-1)}
+            >
+              <PlatformIcon icon={ChevronLeft} size={20} strokeWidth={1.75} />
+            </MobileBarButton>
+            <MobileBarButton type="button" onClick={goToToday}>
+              Today
+            </MobileBarButton>
+            <MobileBarButton
+              type="button"
+              aria-label="Next"
+              title="Next"
+              onClick={() => shiftRange(1)}
+            >
+              <PlatformIcon icon={ChevronRight} size={20} strokeWidth={1.75} />
+            </MobileBarButton>
+            <MobileBarButton
+              type="button"
+              aria-label="Calendars"
+              aria-expanded={calendarPanelOpen}
+              title={
+                hiddenCalendarCount > 0 ? `Calendars (${hiddenCalendarCount} hidden)` : 'Calendars'
+              }
+              data-mobile-calendars
+              onClick={() => setCalendarPanelOpen(open => !open)}
+            >
+              <PlatformIcon icon={Layers} size={20} strokeWidth={1.75} />
+            </MobileBarButton>
+            <MobileNewButton type="button" aria-label="New event" title="New event" onClick={createEvent}>
+              <PlatformIcon icon={Plus} size={18} strokeWidth={2} />
+              <span>New</span>
+            </MobileNewButton>
+          </MobileBar>
+        )}
+        <Header
+          style={
+            mobile
+              ? { display: 'none' }
+              : compact
+                ? { alignItems: 'center', flexWrap: 'wrap' }
+                : undefined
+          }
+        >
           <div>
             <HeaderTitleRow>
               <Title>{headerRange.title}</Title>
@@ -6010,7 +6358,7 @@ export function PureCalendarShell({
             </Button>
           </ToolbarGroup>
         </Header>
-        <Toolbar style={hideInCompact}>
+        <Toolbar style={hideInCompact ?? hideOnMobile}>
           <ToolbarGroup>
             <Button
               ref={navigatorToggleRef}
@@ -6353,11 +6701,47 @@ export function PureCalendarShell({
               onOpenTask={openTaskDetail}
               onAddOnDay={day => createEventOnDay(day)}
             />
+          ) : mobileAgenda ? (
+            <MobileAgenda
+              days={compactDays}
+              events={visibleEvents}
+              tasks={scheduledTasks}
+              timeZone={displayTimeZone}
+              now={now}
+              isLocal={event => isLocalCalendar(store, event.calendarId)}
+              eventColor={event =>
+                calendarCategoryColor(
+                  store.calendars.find(item => item.id === event.calendarId),
+                )
+              }
+              taskColor={EVENT_CATEGORY_COLORS.tasks}
+              onOpenEvent={event => {
+                setSelectedRangeError(null)
+                setSelectedEventId(event.id)
+                setSelectedTaskId(null)
+                setDetailsOpen(true)
+              }}
+              onOpenTask={openTaskDetail}
+            />
           ) : (
             renderEvents()
           )}
         </CalendarViewport>
-        <StatusBand aria-live="polite" style={hideInCompact}>
+        {mobile && (
+          <MobileViewSwitch role="group" aria-label="Switch calendar view">
+            {MOBILE_VIEWS.map(option => (
+              <MobileViewOption
+                key={option.value}
+                type="button"
+                aria-pressed={view === option.value}
+                onClick={() => changeView(option.value)}
+              >
+                {option.label}
+              </MobileViewOption>
+            ))}
+          </MobileViewSwitch>
+        )}
+        <StatusBand aria-live="polite" style={hideInCompact ?? hideOnMobile}>
           <StatusBandItem
             $tone={
               persistFailure || saveState === 'dirty' ? 'pending' : 'rest'
@@ -7311,18 +7695,22 @@ export function PureCalendarShell({
       </AppSettingsPages>
 
       {detailsOpen && (
-        <DetailsOverlayBackdrop onClick={() => setDetailsOpen(false)}>
+        <DetailsOverlayBackdrop
+          onClick={() => setDetailsOpen(false)}
+          {...(mobile ? { 'data-mobile-sheet': '' } : {})}
+        >
           <DetailsOverlay
             ref={detailsOverlayRef}
             tabIndex={-1}
             role="dialog"
             aria-modal="true"
-            aria-label="Calendar details"
+            aria-label={mobile ? 'Event inspector' : 'Calendar details'}
             onClick={event => event.stopPropagation()}
+            {...(mobile ? { 'data-mobile-sheet': '' } : {})}
           >
             <DetailsOverlayHeader>
               <DetailsHeaderCopy>
-                <Kicker>Details</Kicker>
+                {!mobile && <Kicker>Details</Kicker>}
                 <Title>
                   {pendingInvite
                     ? 'Review calendar invite'
@@ -8577,7 +8965,7 @@ export function PureCalendarShell({
                       onSendViaPureMail={() => void sendEventViaPureMail(selectedEvent)}
                     />
                     <DetailsActionRow>
-                      {!selectedEventReadOnly && (
+                      {!mobile && !selectedEventReadOnly && (
                         <Button
                           size="sm"
                           variant={eventEditing ? 'subtle' : 'primary'}
@@ -8624,7 +9012,7 @@ export function PureCalendarShell({
                       <Button size="sm" onClick={downloadSelectedEvent}>
                         Download .ics
                       </Button>
-                      {pendingEventDelete ? (
+                      {mobile ? null : pendingEventDelete ? (
                         <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
                           {selectedEvent.recurrenceRule && (
                             <select
@@ -8677,7 +9065,7 @@ export function PureCalendarShell({
                   />
                 )}
               </DetailsPanel>
-              <DetailsPanel style={{ marginTop: 18 }}>
+              <DetailsPanel style={mobile ? { display: 'none' } : { marginTop: 18 }}>
                 <Kicker>Tasks</Kicker>
                 {scheduledTasks.map(task => (
                   <CalendarRow
@@ -8699,6 +9087,79 @@ export function PureCalendarShell({
                 ))}
               </DetailsPanel>
             </DetailsOverlayBody>
+            {mobile && (
+              <MobileSheetActions aria-label="Event actions">
+                {selectedEvent && !pendingInvite && !pendingDraft && !selectedTask ? (
+                  pendingEventDelete ? (
+                    <>
+                      {selectedEvent.recurrenceRule && (
+                        <select
+                          aria-label="Delete recurring scope"
+                          value={recurrenceEditScope}
+                          onChange={event =>
+                            setRecurrenceEditScope(event.target.value as RecurrenceEditScope)
+                          }
+                        >
+                          <option value="this">This event</option>
+                          <option value="following">This &amp; following</option>
+                          <option value="all">All events</option>
+                        </select>
+                      )}
+                      <MobileSheetButton
+                        type="button"
+                        $tone="danger"
+                        onClick={deleteSelectedEvent}
+                        disabled={selectedEventReadOnly}
+                      >
+                        Confirm delete
+                      </MobileSheetButton>
+                      <MobileSheetButton type="button" onClick={() => setPendingEventDelete(false)}>
+                        Cancel
+                      </MobileSheetButton>
+                    </>
+                  ) : (
+                    <>
+                      {!selectedEventReadOnly && (
+                        <MobileSheetButton
+                          type="button"
+                          $tone={eventEditing ? undefined : 'primary'}
+                          onClick={() => setEventEditing(value => !value)}
+                        >
+                          {eventEditing ? 'Done' : 'Edit'}
+                        </MobileSheetButton>
+                      )}
+                      <MobileSheetButton
+                        type="button"
+                        $tone="danger"
+                        onClick={() => setPendingEventDelete(true)}
+                        disabled={selectedEventReadOnly}
+                      >
+                        Delete
+                      </MobileSheetButton>
+                      <MobileSheetButton
+                        type="button"
+                        onClick={() => {
+                          void saveNow()
+                          setDetailsOpen(false)
+                        }}
+                      >
+                        Close
+                      </MobileSheetButton>
+                    </>
+                  )
+                ) : (
+                  <MobileSheetButton
+                    type="button"
+                    onClick={() => {
+                      void saveNow()
+                      setDetailsOpen(false)
+                    }}
+                  >
+                    Close
+                  </MobileSheetButton>
+                )}
+              </MobileSheetActions>
+            )}
           </DetailsOverlay>
         </DetailsOverlayBackdrop>
       )}
