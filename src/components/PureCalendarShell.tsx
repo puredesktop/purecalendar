@@ -5522,7 +5522,8 @@ export function PureCalendarShell({
         pendingDraft ||
         selectedTask ||
         !selectedEvent ||
-        selectedEventReadOnly
+        selectedEventReadOnly ||
+        (mobileAgenda && !detailsOpen)
       ) {
         return
       }
