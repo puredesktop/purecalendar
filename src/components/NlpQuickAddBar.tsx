@@ -455,7 +455,10 @@ export function NlpQuickAddBar({
         onKeyDown={event => {
           if (event.key === 'Enter' && parsed) {
             event.preventDefault()
-            commit(event.shiftKey ? 'draft' : 'active')
+            // Never email guests on Enter: events with attendees default to private draft
+            // so nobody is invited until the user explicitly chooses Make active.
+            const hasGuests = parsed.attendees.length > 0
+            commit(event.shiftKey || hasGuests ? 'draft' : 'active')
           }
           if (event.key === 'Escape') {
             event.preventDefault()
@@ -467,7 +470,7 @@ export function NlpQuickAddBar({
         }}
         placeholder='Quick add: "Design review Thu 2pm-3pm with Alex"'
         aria-label="Quick add event"
-        title="Type natural language (Q), press Enter to add or Shift+Enter to stage as draft"
+        title="Type natural language (Q), press Enter to add (or stage as draft when guests are listed)"
       />
       {!inputStyle?.display && (
         value ? (
@@ -588,11 +591,15 @@ export function NlpQuickAddBar({
           )}
 
           <ActionRow>
-            <KeyHint>Enter = Add · Shift+Enter = Draft</KeyHint>
+            <KeyHint>
+              {parsed.attendees.length > 0
+                ? 'Enter = Stage Draft (guests not emailed yet)'
+                : 'Enter = Add · Shift+Enter = Draft'}
+            </KeyHint>
             <ActionButtons>
               <Button
                 size="sm"
-                variant="subtle"
+                variant={parsed.attendees.length > 0 ? 'primary' : 'subtle'}
                 onClick={() => commit('draft')}
                 data-nlp-stage-draft
               >
@@ -600,11 +607,11 @@ export function NlpQuickAddBar({
               </Button>
               <Button
                 size="sm"
-                variant="primary"
+                variant={parsed.attendees.length > 0 ? 'subtle' : 'primary'}
                 onClick={() => commit('active')}
                 data-nlp-add-event
               >
-                Add Event
+                {parsed.attendees.length > 0 ? 'Add & Invite' : 'Add Event'}
               </Button>
             </ActionButtons>
           </ActionRow>

@@ -93,7 +93,9 @@ import {
   generateAutoTimeblockPlan,
   normalizeCrossAppProposals,
   openStoreTasksToRequests,
+  proposalOverlapsLiveEvents,
   rejectProposedTimeblock,
+  resolveTimeblockCalendarId,
   undoAcceptedTimeblockBatch,
   type AcceptedTimeblockBatch,
   type AutoTimeblockConfig,
@@ -4265,7 +4267,7 @@ export function PureCalendarShell({
   const commitParsedNlpEvent = useCallback(
     (parsed: ParsedNlpEvent, lifecycle: 'active' | 'draft'): void => {
       const baseStore =
-        firstEditableCalendarId(latestStoreRef.current)
+        resolveTimeblockCalendarId(latestStoreRef.current)
           ? latestStoreRef.current
           : ensureLocalCalendar(latestStoreRef.current).store
       const event = buildEventFromParsedNlp(baseStore, parsed, displayTimeZone, lifecycle)
@@ -4274,7 +4276,7 @@ export function PureCalendarShell({
         return
       }
       setStore(current => {
-        const ensured = firstEditableCalendarId(current)
+        const ensured = resolveTimeblockCalendarId(current)
           ? current
           : ensureLocalCalendar(current).store
         return { ...ensured, events: [...ensured.events, event] }
@@ -4303,11 +4305,6 @@ export function PureCalendarShell({
   const [autoTimeblockOverrides, setAutoTimeblockOverrides] = useState<
     Partial<AutoTimeblockConfig>
   >({
-    workStartMinutes: (availability.availableStartHour ?? 9) * 60,
-    workEndMinutes: Math.max(
-      (availability.availableEndHour ?? 17) * 60,
-      17 * 60 + 30,
-    ),
     horizonDays: 5,
     lunchBufferEnabled: true,
     focusDefenseHoursPerDay: 1.5,
@@ -4355,11 +4352,15 @@ export function PureCalendarShell({
     const startKey = dateKeyInTimeZone(anchorDate, displayTimeZone)
     return DEFAULT_AUTO_TIMEBLOCK_CONFIG(displayTimeZone, startKey, {
       workingDays: availability.availableDays,
+      workStartMinutes: (availability.availableStartHour ?? 9) * 60,
+      workEndMinutes: (availability.availableEndHour ?? 17) * 60,
       ...autoTimeblockOverrides,
     })
   }, [
     anchorDate,
     availability.availableDays,
+    availability.availableStartHour,
+    availability.availableEndHour,
     autoTimeblockOverrides,
     displayTimeZone,
   ])
@@ -4446,7 +4447,9 @@ export function PureCalendarShell({
   const handleCommitProposals = useCallback(
     (proposalIds: string[], mode: 'active' | 'draft') => {
       if (!autoTimeblockPlan || proposalIds.length === 0) return
-      const baseStore = firstEditableCalendarId(latestStoreRef.current)
+      // Never auto-publish private tasks/notes to a shared team calendar:
+      // ensure a personal/local writable calendar exists before committing.
+      const baseStore = resolveTimeblockCalendarId(latestStoreRef.current)
         ? latestStoreRef.current
         : ensureLocalCalendar(latestStoreRef.current).store
       const result = commitApprovedTimeblocks(
@@ -4456,16 +4459,22 @@ export function PureCalendarShell({
         displayTimeZone,
         mode,
       )
-      if (!result.undoBatch) return
-      setStore(result.store)
-      setAutoTimeblockPlan(prev =>
-        prev ? { ...prev, proposals: result.proposals } : prev,
-      )
-      setLastAcceptedBatch(result.undoBatch)
-      recordUserOperation(
-        'calendar.event.create',
-        `Accepted ${result.undoBatch.createdEventIds.length} auto-timeblock proposal(s)`,
-      )
+      if (result.undoBatch) {
+        setStore(result.store)
+        setAutoTimeblockPlan(prev =>
+          prev ? { ...prev, proposals: result.proposals } : prev,
+        )
+        setLastAcceptedBatch(result.undoBatch)
+        recordUserOperation(
+          'calendar.event.create',
+          `Accepted ${result.undoBatch.createdEventIds.length} auto-timeblock proposal(s)`,
+        )
+      }
+      if (result.conflictedIds.length > 0) {
+        setDraftError(
+          `${result.conflictedIds.length} proposed slot(s) conflicted with a newer calendar event and were skipped — click Propose Plan to refresh open slots.`,
+        )
+      }
     },
     [autoTimeblockPlan, displayTimeZone],
   )
@@ -4604,6 +4613,8 @@ export function PureCalendarShell({
         startKey,
         {
           workingDays: availability.availableDays,
+          workStartMinutes: (availability.availableStartHour ?? 9) * 60,
+          workEndMinutes: (availability.availableEndHour ?? 17) * 60,
           ...nextOverrides,
         },
       )
@@ -6642,9 +6653,14 @@ export function PureCalendarShell({
                       </ProposedSlotBlock>
                     )
                   })}
-                {pendingTimeblockProposals
-                  .filter(proposal => proposal.dateKey === key)
-                  .map(proposal => {
+                {!mobile &&
+                  pendingTimeblockProposals
+                    .filter(
+                      proposal =>
+                        proposal.dateKey === key &&
+                        !proposalOverlapsLiveEvents(proposal, store, displayTimeZone),
+                    )
+                    .map(proposal => {
                     const startMin = minutesFromIso(proposal.startsAt, displayTimeZone)
                     const endMin = Math.max(
                       startMin + MIN_EVENT_MINUTES,
@@ -7547,6 +7563,8 @@ export function PureCalendarShell({
               startKey,
               {
                 workingDays: availability.availableDays,
+                workStartMinutes: (availability.availableStartHour ?? 9) * 60,
+                workEndMinutes: (availability.availableEndHour ?? 17) * 60,
                 ...nextOverrides,
               },
             )

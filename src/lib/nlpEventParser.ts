@@ -217,6 +217,7 @@ export function parseNlpEvent(
   let explicitDuration = false
   let startHour = defaultHour
   let startMinute = defaultMinute
+  let explicitEndWall: { hour: number; minute: number; nextDay: boolean } | null = null
   let durationMinutes = defaultDuration
 
   // 1. Extract explicit `@Location` (quoted `@"Room 4B"` or unquoted `@Home` / `@Room 4B` up to stop token)
@@ -241,6 +242,18 @@ export function parseNlpEvent(
         const removeLen = 1 + kept.join(' ').length
         working = stripSpan(working, removeStart, removeLen)
       }
+    }
+  }
+
+  // 1b. Extract ISO date (`YYYY-MM-DD`) BEFORE time-range parsing so `2026-12-07 2pm-3pm`
+  // never lets the range regex consume part of the ISO date!
+  const isoMatch = working.match(/\b(?:on\s+)?(\d{4}-\d{2}-\d{2})\b/i)
+  if (isoMatch && isoMatch.index !== undefined) {
+    const [y, m, d] = isoMatch[1]!.split('-').map(Number)
+    if (isValidCalendarDate(y!, m!, d!)) {
+      dateKey = isoMatch[1]!
+      explicitDate = true
+      working = stripSpan(working, isoMatch.index, isoMatch[0].length)
     }
   }
 
@@ -309,6 +322,7 @@ export function parseNlpEvent(
         const endTotal = h2 * 60 + rawM2
         if (endTotal > startTotal) {
           durationMinutes = endTotal - startTotal
+          explicitEndWall = { hour: h2, minute: rawM2, nextDay: false }
           explicitDuration = true
         } else if (endTotal === startTotal) {
           warnings.push('End time matches start time — using default duration.')
@@ -316,6 +330,7 @@ export function parseNlpEvent(
           // e.g. "11pm-1am" wraps overnight, or "3pm-2pm" warns
           if (h1 >= 18 && h2 <= 6) {
             durationMinutes = 24 * 60 - startTotal + endTotal
+            explicitEndWall = { hour: h2, minute: rawM2, nextDay: true }
             explicitDuration = true
           } else {
             warnings.push('End time is before start time — using default duration.')
@@ -368,19 +383,9 @@ export function parseNlpEvent(
     }
   }
 
-  // 5. Extract date (`YYYY-MM-DD`, `today`, `tomorrow`/`tmrw`, `tonight`, `next/this <weekday>`, `<weekday>`, `May 14` / `Dec 5`)
-  const isoMatch = working.match(/\b(?:on\s+)?(\d{4}-\d{2}-\d{2})\b/i)
-  if (isoMatch && isoMatch.index !== undefined) {
-    const [y, m, d] = isoMatch[1]!.split('-').map(Number)
-    if (isValidCalendarDate(y!, m!, d!)) {
-      dateKey = isoMatch[1]!
-      explicitDate = true
-      working = stripSpan(working, isoMatch.index, isoMatch[0].length)
-    }
-  }
-
+  // 5. Extract remaining date forms (`today`, `tomorrow`/`tmrw`, `tonight`, `next/this <weekday>`, `<weekday>`, `May 14` / `Dec 5`)
   if (!explicitDate) {
-    const relMatch = working.match(/\b(today|tomorrow|tmrw|tonight)\b/i)
+    const relMatch = working.match(/(?<![@.])\b(today|tomorrow|tmrw|tonight)\b(?!@)/i)
     if (relMatch && relMatch.index !== undefined) {
       const token = relMatch[1]!.toLowerCase()
       if (token === 'tomorrow' || token === 'tmrw') {
@@ -400,7 +405,7 @@ export function parseNlpEvent(
 
   if (!explicitDate) {
     const weekdayMatch = working.match(
-      /\b(?:on\s+)?(?:(this|next)\s+)?(sun(?:day)?|mon(?:day)?|tue(?:s|sday|day)?|wed(?:nesday)?|thu(?:r|rs|rsday|rday|day)?|fri(?:day)?|sat(?:urday)?)\b/i,
+      /(?<![@.])\b(?:on\s+)?(?:(this|next)\s+)?(sun(?:day)?|mon(?:day)?|tue(?:s|sday|day)?|wed(?:nesday)?|thu(?:r|rs|rsday|rday|day)?|fri(?:day)?|sat(?:urday)?)\b(?![@.])/i,
     )
     if (weekdayMatch && weekdayMatch.index !== undefined) {
       const qualifier = weekdayMatch[1]?.toLowerCase()
@@ -504,17 +509,65 @@ export function parseNlpEvent(
     warnings.push(`No time specified — defaulting to ${formatWallTime(startHour * 60 + startMinute)}.`)
   }
 
+  const wallTimeOfInstant = (iso: string): string => {
+    const parts = new Intl.DateTimeFormat('en-US', {
+      timeZone,
+      hour: '2-digit',
+      minute: '2-digit',
+      hourCycle: 'h23',
+    }).formatToParts(new Date(iso))
+    const hh = parts.find(p => p.type === 'hour')?.value ?? '00'
+    const mm = parts.find(p => p.type === 'minute')?.value ?? '00'
+    return `${hh === '24' ? '00' : hh}:${mm}`
+  }
+
+  const requestedStartWall = formatWallTime(startHour * 60 + startMinute)
   const startsAt = instantFromZonedWallTime(dateKey, startHour, startMinute, timeZone)
+  const actualStartWall = wallTimeOfInstant(startsAt)
+  if (explicitTime && actualStartWall !== requestedStartWall) {
+    warnings.push(
+      `${requestedStartWall} does not exist on ${dateKey} due to daylight saving transition — adjusted to ${actualStartWall}.`,
+    )
+  }
+
   const startMs = Date.parse(startsAt)
-  const endMs = startMs + durationMinutes * 60_000
-  const endsAt = new Date(endMs).toISOString()
+  let endsAt: string
+  if (explicitEndWall) {
+    const endDateKey = explicitEndWall.nextDay
+      ? addDaysToDateKey(dateKey, 1)
+      : dateKey
+    const requestedEndWall = formatWallTime(
+      explicitEndWall.hour * 60 + explicitEndWall.minute,
+    )
+    const resolvedEndIso = instantFromZonedWallTime(
+      endDateKey,
+      explicitEndWall.hour,
+      explicitEndWall.minute,
+      timeZone,
+    )
+    const resolvedEndMs = Date.parse(resolvedEndIso)
+    if (Number.isFinite(resolvedEndMs) && resolvedEndMs > startMs) {
+      endsAt = resolvedEndIso
+      durationMinutes = Math.round((resolvedEndMs - startMs) / 60_000)
+      const actualEndWall = wallTimeOfInstant(endsAt)
+      if (actualEndWall !== requestedEndWall) {
+        warnings.push(
+          `${requestedEndWall} does not exist on ${endDateKey} due to daylight saving transition — adjusted to ${actualEndWall}.`,
+        )
+      }
+    } else {
+      endsAt = new Date(startMs + durationMinutes * 60_000).toISOString()
+    }
+  } else {
+    endsAt = new Date(startMs + durationMinutes * 60_000).toISOString()
+  }
 
   if (explicitDate && explicitTime && startMs < now.getTime() - 60_000) {
     warnings.push('Selected start time is in the past.')
   }
 
-  const startTime = formatWallTime(startHour * 60 + startMinute)
-  const endTime = formatWallTime(startHour * 60 + startMinute + durationMinutes)
+  const startTime = actualStartWall
+  const endTime = wallTimeOfInstant(endsAt)
 
   let confidence: 'high' | 'medium' | 'low'
   if (explicitDate && explicitTime && cleanTitle.length > 0) {
@@ -569,8 +622,22 @@ export function detectNlpEventConflicts(
     windowEnd,
   )
 
+  const BARE_DATE_RE = /^\d{4}-\d{2}-\d{2}$/
   return expanded.filter(ev => {
-    if (ev.status === 'cancelled' || ev.busyStatus === 'free' || ev.allDay) return false
+    if (ev.status === 'cancelled' || ev.busyStatus === 'free') return false
+    if (ev.allDay) {
+      const startKey = BARE_DATE_RE.test(ev.startsAt.trim())
+        ? ev.startsAt.trim()
+        : dateKeyInTimeZone(ev.startsAt, safeZone)
+      const endKeyRaw = BARE_DATE_RE.test(ev.endsAt.trim())
+        ? ev.endsAt.trim()
+        : dateKeyInTimeZone(ev.endsAt, safeZone)
+      const evStart = Date.parse(instantFromZonedWallTime(startKey, 0, 0, safeZone))
+      const endKey = endKeyRaw > startKey ? endKeyRaw : addDaysToDateKey(startKey, 1)
+      const evEnd = Date.parse(instantFromZonedWallTime(endKey, 0, 0, safeZone))
+      if (!Number.isFinite(evStart) || !Number.isFinite(evEnd) || evEnd <= evStart) return false
+      return evStart < endMs && evEnd > startMs
+    }
     const evStart = parseEventBoundMs(ev.startsAt, safeZone)
     const evEnd = parseEventBoundMs(ev.endsAt, safeZone)
     if (!Number.isFinite(evStart) || !Number.isFinite(evEnd) || evEnd <= evStart) return false
@@ -580,6 +647,7 @@ export function detectNlpEventConflicts(
 
 /**
  * Build a CalendarEvent from a ParsedNlpEvent, choosing `draft` or `active` lifecycle.
+ * Excludes shared team calendars (`team:*`) from automatic selection.
  */
 export function buildEventFromParsedNlp(
   store: CalendarStore,
@@ -588,10 +656,17 @@ export function buildEventFromParsedNlp(
   lifecycle: 'draft' | 'active',
 ): CalendarEvent | null {
   const safeZone = isValidTimeZone(timeZone) ? timeZone : systemTimeZone()
+  const isPersonalEditable = (c: CalendarStore['calendars'][number]) =>
+    !c.readOnly && !c.id.startsWith('team:')
   const focusCal = parsed.isFocusBlock
-    ? store.calendars.find(c => !c.readOnly && c.name.toLowerCase().includes('focus'))
+    ? store.calendars.find(c => isPersonalEditable(c) && c.name.toLowerCase().includes('focus'))
     : undefined
-  const calendarId = focusCal?.id ?? firstEditableCalendarId(store)
+  const personalCal = store.calendars.find(isPersonalEditable)
+  const fallback = firstEditableCalendarId(store)
+  const calendarId =
+    focusCal?.id ??
+    personalCal?.id ??
+    (fallback && !fallback.startsWith('team:') ? fallback : null)
   if (!calendarId) return null
 
   const draft = createDraftEvent(calendarId, parsed.startsAt, parsed.title, safeZone)
@@ -625,11 +700,13 @@ export function findNextConflictFreeSlotForParsed(
   const parsedStartMs = Date.parse(parsed.startsAt)
   const visibleCalIds = new Set(store.calendars.filter(c => c.visible).map(c => c.id))
   const visibleEvents = store.events.filter(e => visibleCalIds.has(e.calendarId))
+  const workStartHour = store.settings.availableStartHour ?? store.settings.workStart ?? 9
+  const workEndHour = store.settings.availableEndHour ?? store.settings.workEnd ?? 17
   const config = DEFAULT_AUTO_TIMEBLOCK_CONFIG(safeZone, parsed.date, {
     horizonDays: 5,
     workingDays: store.settings.availableDays ?? [1, 2, 3, 4, 5],
-    workStartMinutes: (store.settings.availableStartHour ?? store.settings.workStart ?? 9) * 60,
-    workEndMinutes: (store.settings.availableEndHour ?? store.settings.workEnd ?? 17) * 60 + 30,
+    workStartMinutes: workStartHour * 60,
+    workEndMinutes: workEndHour * 60,
     lunchBufferEnabled: false,
     nowMs: Number.isFinite(parsedStartMs) ? parsedStartMs : Date.now(),
   })

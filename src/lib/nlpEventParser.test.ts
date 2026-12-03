@@ -160,4 +160,94 @@ describe('nlpEventParser', () => {
     expect(active.lifecycle).toBe('active')
     expect(active.status).toBe('confirmed')
   })
+
+  it('handles ISO dates with ranges, weekday email local-parts, DST transitions, busy all-day conflicts, and exact workEndHour', () => {
+    // ISO date + time range must not eat the end time
+    const isoRange = parseNlpEvent('Planning 2026-12-07 2pm-3pm', {
+      now: NOW,
+      timeZone: TZ,
+    })!
+    expect(isoRange.date).toBe('2026-12-07')
+    expect(isoRange.startTime).toBe('14:00')
+    expect(isoRange.endTime).toBe('15:00')
+    expect(isoRange.durationMinutes).toBe(60)
+
+    // Email local-part "mon@example.com" must not trigger Monday weekday parsing
+    const withMonEmail = parseNlpEvent('Planning 2pm with mon@example.com', {
+      now: NOW,
+      timeZone: TZ,
+    })!
+    expect(withMonEmail.date).toBe('2026-12-02') // stays today, not shifted to Monday!
+    expect(withMonEmail.attendees).toEqual([
+      { name: 'Mon', email: 'mon@example.com' },
+    ])
+
+    // DST spring-forward in America/Los_Angeles (2027-03-14): 1am-4am wall clock = 2 elapsed hours
+    const dstSpan = parseNlpEvent('Maintenance on March 14 2027 1am-4am', {
+      now: NOW,
+      timeZone: TZ,
+    })!
+    expect(dstSpan.date).toBe('2027-03-14')
+    expect(dstSpan.startTime).toBe('01:00')
+    expect(dstSpan.endTime).toBe('04:00')
+    expect(dstSpan.durationMinutes).toBe(120)
+
+    // Nonexistent spring-forward start time 2:30am emits a clear warning
+    const dstGap = parseNlpEvent('Maintenance on March 14 2027 2:30am', {
+      now: NOW,
+      timeZone: TZ,
+    })!
+    expect(dstGap.warnings.some(w => w.includes('daylight saving'))).toBe(true)
+
+    // Busy all-day event triggers conflict detection, and Move-to respects exact workEndHour (15:00)
+    const store = calendarFixture()
+    store.settings = {
+      ...store.settings,
+      workStart: 9,
+      workEnd: 15,
+      availableStartHour: 9,
+      availableEndHour: 15,
+    }
+    store.events = [
+      {
+        ...store.events[0]!,
+        id: 'ooo_allday',
+        title: 'Out of office',
+        startsAt: '2026-12-03',
+        endsAt: '2026-12-04',
+        allDay: true,
+        busyStatus: 'busy',
+        status: 'confirmed',
+        recurrenceRule: undefined,
+      },
+      {
+        ...store.events[0]!,
+        id: 'fri_busy',
+        title: 'Workshop',
+        startsAt: instantFromZonedWallTime('2026-12-04', 9, 0, TZ),
+        endsAt: instantFromZonedWallTime('2026-12-04', 15, 0, TZ),
+        allDay: false,
+        busyStatus: 'busy',
+        status: 'confirmed',
+        recurrenceRule: undefined,
+      },
+    ]
+    const onOoo = parseNlpEvent('Design sync 2026-12-03 10am-11am', {
+      now: NOW,
+      timeZone: TZ,
+    })!
+    expect(detectNlpEventConflicts(onOoo, store, TZ).map(e => e.id)).toEqual([
+      'ooo_allday',
+    ])
+
+    const lateFri = parseNlpEvent('Sync 2026-12-04 14:30 for 30m', {
+      now: NOW,
+      timeZone: TZ,
+    })!
+    const nextSlot = findNextConflictFreeSlotForParsed(lateFri, store, TZ)
+    // Must NOT offer 15:00-15:30 on Friday since workEndHour is 15! Must jump to Monday 09:00!
+    expect(nextSlot).not.toBeNull()
+    expect(nextSlot!.date).toBe('2026-12-07')
+    expect(nextSlot!.startTime).toBe('09:00')
+  })
 })

@@ -12,6 +12,7 @@ import {
   openStoreTasksToRequests,
   proposedTimeblockToDraftEvent,
   rejectProposedTimeblock,
+  resolveTimeblockCalendarId,
   undoAcceptedTimeblockBatch,
   type TimeblockRequest,
 } from './autoTimeblock'
@@ -348,5 +349,99 @@ describe('autoTimeblock engine', () => {
     const focusBlocks = buildFocusDefenseRequests(config)
     expect(focusBlocks).toHaveLength(2)
     expect(focusBlocks[0]!.durationMinutes).toBe(120)
+  })
+
+  it('never auto-selects team calendars, preserves unrelated task edits on undo, leaves tasks unmoved on draft stage, rechecks stale conflicts, and uses provider source', () => {
+    const store = calendarFixture()
+    // Put a writable team calendar named "Focus" ahead of personal calendars
+    store.calendars = [
+      {
+        id: 'team:focus',
+        sourceId: 'src_team',
+        name: 'Team Focus',
+        color: '#336699',
+        visible: true,
+      },
+      ...store.calendars,
+    ]
+    expect(resolveTimeblockCalendarId(store)).toBe('cal_focus')
+
+    // Add an unrelated task to ensure Undo never clobbers its edits
+    store.tasks.push({
+      id: 'task_unrelated',
+      calendarId: 'cal_focus',
+      title: 'Original unrelated title',
+      sourceLabel: 'PureTasks',
+      status: 'open',
+      syncState: 'synced',
+    })
+
+    const config = DEFAULT_AUTO_TIMEBLOCK_CONFIG(TZ, '2026-12-03', {
+      horizonDays: 3,
+      nowMs: Date.parse(instantFromZonedWallTime('2026-12-03', 8, 0, TZ)),
+    })
+    const requests = openStoreTasksToRequests([store.tasks[0]!])
+    const plan = generateAutoTimeblockPlan(requests, store.events, config)
+    expect(plan.proposals).toHaveLength(1)
+
+    // Stage as Draft must NOT reschedule existing task_brief
+    const origStart = store.tasks[0]!.scheduledStart
+    const draftStage = commitApprovedTimeblocks(
+      store,
+      plan.proposals,
+      [plan.proposals[0]!.id],
+      TZ,
+      'draft',
+    )
+    expect(draftStage.store.tasks[0]!.scheduledStart).toBe(origStart)
+    const createdEvent = draftStage.store.events[draftStage.store.events.length - 1]!
+    expect(createdEvent.source).toBe('provider') // Google sync compatible
+    expect(createdEvent.lifecycle).toBe('draft')
+
+    // Accept active, then edit unrelated task, then Undo -> unrelated task edit survives!
+    const activeCommit = commitApprovedTimeblocks(
+      store,
+      plan.proposals,
+      [plan.proposals[0]!.id],
+      TZ,
+      'active',
+    )
+    const editedStore = {
+      ...activeCommit.store,
+      tasks: activeCommit.store.tasks.map(t =>
+        t.id === 'task_unrelated' ? { ...t, title: 'Renamed by user', status: 'done' as const } : t,
+      ),
+    }
+    const undone = undoAcceptedTimeblockBatch(
+      editedStore,
+      activeCommit.proposals,
+      activeCommit.undoBatch!,
+    )
+    const unrelatedAfter = undone.store.tasks.find(t => t.id === 'task_unrelated')!
+    expect(unrelatedAfter.title).toBe('Renamed by user')
+    expect(unrelatedAfter.status).toBe('done')
+
+    // Stale conflict recheck: if a new meeting syncs into the proposed slot before Accept, Accept skips it
+    const syncedMeeting = makeEvent(
+      'synced_override',
+      plan.proposals[0]!.dateKey,
+      9,
+      0,
+      12,
+      0,
+    )
+    const storeWithNewMeeting = {
+      ...store,
+      events: [...store.events, syncedMeeting],
+    }
+    const staleCommit = commitApprovedTimeblocks(
+      storeWithNewMeeting,
+      plan.proposals,
+      [plan.proposals[0]!.id],
+      TZ,
+      'active',
+    )
+    expect(staleCommit.conflictedIds).toEqual([plan.proposals[0]!.id])
+    expect(staleCommit.undoBatch).toBeNull()
   })
 })

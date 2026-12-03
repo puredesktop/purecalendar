@@ -146,12 +146,19 @@ export interface AutoTimeblockPlan {
   summary: AutoTimeblockSummary
 }
 
+export interface AcceptedTaskSnapshot {
+  id: string
+  scheduledStart?: string
+  scheduledEnd?: string
+  syncState: CalendarTask['syncState']
+}
+
 export interface AcceptedTimeblockBatch {
   batchId: string
   acceptedAt: string
   proposalIds: string[]
   createdEventIds: string[]
-  previousTasks: CalendarTask[]
+  previousTasks: AcceptedTaskSnapshot[]
 }
 
 const MINUTE_MS = 60_000
@@ -771,28 +778,38 @@ export function formatMinutesLabel(minutes: number): string {
 }
 
 /**
- * Resolve the target calendar id for a timeblock (preferring Focus calendar for focus/task blocks).
+ * Resolve the target calendar id for a timeblock (preferring a personal Focus
+ * calendar for focus/task blocks). NEVER auto-selects shared team calendars
+ * (`team:*`) so private task titles and notes are never published to a team.
  */
 export function resolveTimeblockCalendarId(
   store: CalendarStore,
   preferredCalendarId?: string,
 ): string | null {
+  const isPersonalEditable = (c: CalendarStore['calendars'][number]) =>
+    !c.readOnly && !c.id.startsWith('team:')
   if (
     preferredCalendarId &&
-    store.calendars.some(c => c.id === preferredCalendarId && !c.readOnly)
+    store.calendars.some(c => c.id === preferredCalendarId && isPersonalEditable(c))
   ) {
     return preferredCalendarId
   }
   const focusCal = store.calendars.find(
-    c => !c.readOnly && c.name.toLowerCase().includes('focus'),
+    c => isPersonalEditable(c) && c.name.toLowerCase().includes('focus'),
   )
   if (focusCal) return focusCal.id
-  return firstEditableCalendarId(store)
+  const firstPersonal = store.calendars.find(isPersonalEditable)
+  if (firstPersonal) return firstPersonal.id
+  const fallback = firstEditableCalendarId(store)
+  return fallback && !fallback.startsWith('team:') ? fallback : null
 }
+
+let commitIdSeq = 0
 
 /**
  * Convert a proposed timeblock into a staged `draft` CalendarEvent.
  * Preserves the Proposal-First invariant: NEVER creates an `active` event.
+ * Keeps `source: 'provider'` so accepted timeblocks on Google calendars sync.
  */
 export function proposedTimeblockToDraftEvent(
   proposal: ProposedTimeblock,
@@ -800,14 +817,15 @@ export function proposedTimeblockToDraftEvent(
   timeZone: string,
 ): CalendarEvent {
   const base = createDraftEvent(calendarId, proposal.startsAt, proposal.title, timeZone)
+  commitIdSeq += 1
   return {
     ...base,
-    id: `atb_evt_${proposal.id}`,
+    id: `atb_evt_${proposal.id}_${Date.now()}_${commitIdSeq}`,
     endsAt: proposal.endsAt,
     lifecycle: 'draft',
     status: 'tentative',
     busyStatus: 'busy',
-    source: 'task',
+    source: 'provider',
     description: [
       proposal.notes,
       `Auto-timeblocked (${proposal.sourceLabel}) — ${proposal.rationale}`,
@@ -821,10 +839,57 @@ export function proposedTimeblockToDraftEvent(
 }
 
 /**
+ * Check whether a proposed timeblock slot overlaps any live busy event in `store`.
+ */
+export function proposalOverlapsLiveEvents(
+  proposal: Pick<ProposedTimeblock, 'startsAt' | 'endsAt'>,
+  store: CalendarStore,
+  timeZone: string,
+): boolean {
+  const safeZone = isValidTimeZone(timeZone) ? timeZone : systemTimeZone()
+  const pStart = Date.parse(proposal.startsAt)
+  const pEnd = Date.parse(proposal.endsAt)
+  if (!Number.isFinite(pStart) || !Number.isFinite(pEnd) || pEnd <= pStart) {
+    return false
+  }
+  const visibleCalIds = new Set(store.calendars.filter(c => c.visible).map(c => c.id))
+  const windowStart = new Date(pStart - 24 * 60 * 60_000).toISOString()
+  const windowEnd = new Date(pEnd + 24 * 60 * 60_000).toISOString()
+  const expanded = eventsInRange(
+    store.events.filter(e => visibleCalIds.has(e.calendarId)),
+    windowStart,
+    windowEnd,
+  )
+  for (const ev of expanded) {
+    if (ev.status === 'cancelled' || ev.busyStatus === 'free') continue
+    if (ev.allDay) {
+      const startKey = BARE_DATE_RE.test(ev.startsAt.trim())
+        ? ev.startsAt.trim()
+        : dateKeyInTimeZone(ev.startsAt, safeZone)
+      const endKeyRaw = BARE_DATE_RE.test(ev.endsAt.trim())
+        ? ev.endsAt.trim()
+        : dateKeyInTimeZone(ev.endsAt, safeZone)
+      const s = Date.parse(instantFromZonedWallTime(startKey, 0, 0, safeZone))
+      const endKey = endKeyRaw > startKey ? endKeyRaw : addDaysToDateKey(startKey, 1)
+      const e = Date.parse(instantFromZonedWallTime(endKey, 0, 0, safeZone))
+      if (Number.isFinite(s) && Number.isFinite(e) && s < pEnd && e > pStart) return true
+      continue
+    }
+    const s = parseEventBoundMs(ev.startsAt, safeZone)
+    const e = parseEventBoundMs(ev.endsAt, safeZone)
+    if (Number.isFinite(s) && Number.isFinite(e) && e > s && s < pEnd && e > pStart) {
+      return true
+    }
+  }
+  return false
+}
+
+/**
  * Commit one or more user-approved proposals into the CalendarStore.
  * `mode: 'active'` confirms them as active events (after explicit Accept / Accept All);
- * `mode: 'draft'` stages them as persistent editable draft events (`lifecycle: 'draft'`).
- * Returns the updated store, updated proposal statuses, and an undo batch record.
+ * `mode: 'draft'` stages them as persistent editable draft events (`lifecycle: 'draft'`)
+ * without mutating/rescheduling linked tasks.
+ * Rechecks live store conflicts before writing so stale proposals never overwrite new meetings.
  */
 export function commitApprovedTimeblocks(
   store: CalendarStore,
@@ -836,21 +901,31 @@ export function commitApprovedTimeblocks(
   store: CalendarStore
   proposals: ProposedTimeblock[]
   undoBatch: AcceptedTimeblockBatch | null
+  conflictedIds: string[]
 } {
   const targetSet = new Set(targetIds)
   const toCommit = proposals.filter(p => targetSet.has(p.id) && p.status === 'proposed')
   if (toCommit.length === 0) {
-    return { store, proposals: [...proposals], undoBatch: null }
+    return { store, proposals: [...proposals], undoBatch: null, conflictedIds: [] }
   }
 
   const createdEvents: CalendarEvent[] = []
   const createdEventIds: string[] = []
-  const previousTasks = store.tasks.map(t => ({ ...t }))
-  let nextTasks = store.tasks.map(t => ({ ...t }))
+  const conflictedIds: string[] = []
+  const previousTaskSnapshots: AcceptedTaskSnapshot[] = []
+  const snapshottedTaskIds = new Set<string>()
+  let nextTasks = store.tasks
   const committedById = new Map<string, string>()
 
+  // Build an evolving store view so proposals within the same batch also don't overlap each other
+  let workingStore = store
+
   for (const proposal of toCommit) {
-    const calendarId = resolveTimeblockCalendarId(store, proposal.calendarId)
+    if (proposalOverlapsLiveEvents(proposal, workingStore, timeZone)) {
+      conflictedIds.push(proposal.id)
+      continue
+    }
+    const calendarId = resolveTimeblockCalendarId(workingStore, proposal.calendarId)
     if (!calendarId) continue
     const draft = proposedTimeblockToDraftEvent(proposal, calendarId, timeZone)
     const event: CalendarEvent =
@@ -865,8 +940,24 @@ export function commitApprovedTimeblocks(
     createdEvents.push(event)
     createdEventIds.push(event.id)
     committedById.set(proposal.id, event.id)
+    workingStore = {
+      ...workingStore,
+      events: [...workingStore.events, event],
+    }
 
-    if (proposal.taskId) {
+    // Only reschedule linked CalendarTask when explicitly accepted as active —
+    // staging a private draft must never move an existing scheduled task.
+    if (mode === 'active' && proposal.taskId) {
+      const existingTask = store.tasks.find(t => t.id === proposal.taskId)
+      if (existingTask && !snapshottedTaskIds.has(existingTask.id)) {
+        snapshottedTaskIds.add(existingTask.id)
+        previousTaskSnapshots.push({
+          id: existingTask.id,
+          scheduledStart: existingTask.scheduledStart,
+          scheduledEnd: existingTask.scheduledEnd,
+          syncState: existingTask.syncState,
+        })
+      }
       nextTasks = nextTasks.map(task =>
         task.id === proposal.taskId
           ? {
@@ -881,14 +972,10 @@ export function commitApprovedTimeblocks(
   }
 
   if (createdEvents.length === 0) {
-    return { store, proposals: [...proposals], undoBatch: null }
+    return { store, proposals: [...proposals], undoBatch: null, conflictedIds }
   }
 
-  const existingIds = new Set(store.events.map(e => e.id))
-  const mergedEvents = [
-    ...store.events,
-    ...createdEvents.filter(e => !existingIds.has(e.id)),
-  ]
+  const mergedEvents = [...store.events, ...createdEvents]
 
   const nextProposals = proposals.map(p => {
     const stagedEventId = committedById.get(p.id)
@@ -913,8 +1000,9 @@ export function commitApprovedTimeblocks(
       acceptedAt: new Date().toISOString(),
       proposalIds: Array.from(committedById.keys()),
       createdEventIds,
-      previousTasks,
+      previousTasks: previousTaskSnapshots,
     },
+    conflictedIds,
   }
 }
 
@@ -934,7 +1022,9 @@ export function rejectProposedTimeblock(
 
 /**
  * Undo a previously accepted timeblock batch: removes the created events,
- * restores previous task scheduling metadata, and returns proposals to `'proposed'`.
+ * restores ONLY scheduling metadata on the exact tasks touched by the batch
+ * (preserving any unrelated task renames/completions), and returns proposals
+ * to `'proposed'`.
  */
 export function undoAcceptedTimeblockBatch(
   store: CalendarStore,
@@ -949,7 +1039,16 @@ export function undoAcceptedTimeblockBatch(
   const previousTaskMap = new Map(batch.previousTasks.map(t => [t.id, t]))
 
   const nextEvents = store.events.filter(event => !removeEventIds.has(event.id))
-  const nextTasks = store.tasks.map(task => previousTaskMap.get(task.id) ?? task)
+  const nextTasks = store.tasks.map(task => {
+    const prev = previousTaskMap.get(task.id)
+    if (!prev) return task
+    return {
+      ...task,
+      scheduledStart: prev.scheduledStart,
+      scheduledEnd: prev.scheduledEnd,
+      syncState: prev.syncState,
+    }
+  })
   const nextProposals = proposals.map(p =>
     restoreProposalIds.has(p.id)
       ? {
