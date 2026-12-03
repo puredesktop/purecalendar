@@ -203,6 +203,35 @@ export const selectedRow = css`
 `
 
 
+/**
+ * Every control at least 44px to press and every field at 16px (so a phone never zooms into it). `root` is the
+ * selector the rules hang from: plain for a finger or a narrow window, `[data-embed='mobile']` inside PureMobile.
+ */
+const touchTargets = (root: string) => `
+  ${root} body button[class*='Button__StyledButton-']:not([data-calendar-flat], [data-editor-toolbar] *, [data-compact-room] *),
+  ${root} body :is([class*='DocumentSwitcher__SecondaryButton-'], [class*='DocumentSwitcher__PrimaryButton-']):not([data-compact-room] *),
+  ${root} body [role='group'][aria-label='Calendar view'] button:not([data-compact-room] *) {
+    height: auto;
+    min-height: 44px;
+    padding-inline: 14px;
+  }
+  ${root} body :is(input:not([type='checkbox'], [type='radio'], [type='hidden'], [type='file'], [type='color']), select, textarea):not([data-compact-room] *) {
+    min-height: 44px;
+  }
+  ${root} body :is(input:not([type='checkbox'], [type='radio'], [type='hidden'], [type='file'], [type='color']), select, textarea):not([data-compact-room] *) {
+    font-size: max(16px, 1em);
+  }
+  ${root} body input:is([type='checkbox'], [type='radio']):not([data-compact-room] *) {
+    width: 20px;
+    height: 20px;
+    margin: 0;
+  }
+  ${root} body label:has(> input:is([type='checkbox'], [type='radio'])):not([data-compact-room] *) {
+    min-height: 44px;
+    align-items: center;
+  }
+`
+
 export const CalendarStyles = createGlobalStyle`
   :root {
     ${PALETTE_DARK} ${NEUTRAL_DARK}
@@ -323,38 +352,25 @@ export const CalendarStyles = createGlobalStyle`
   /* A narrow window: a dialog keeps a 12px margin each side. The command palette's role sits on its full-window scrim,
      which must stay full width; its box is already min(560px, 92vw). */
   @media (max-width: 768px) {
-    :root body [role='dialog']:not([aria-label='Command palette']) {
+    :root body [role='dialog']:not([aria-label='Command palette'], [data-mobile-sheet]) {
       box-sizing: border-box;
       max-width: calc(100vw - 24px);
     }
   }
 
-  /* A finger, or a narrow window: every control at least 44px to press. Desktop density is untouched, and so is the
-     calendar held in a page, which keeps its own compact measure. Event blocks on the grid keep their timed heights. */
+  /* A finger, or a narrow window, or embedded in PureMobile: every control at least 44px to press. Desktop density is
+     untouched, and so is the calendar held in a page, which keeps its own compact measure. */
   @media (pointer: coarse), (max-width: 768px) {
-    :root:root body button[class*='Button__StyledButton-']:not([data-calendar-flat], [data-editor-toolbar] *, [data-compact-room] *),
-    :root:root body :is([class*='DocumentSwitcher__SecondaryButton-'], [class*='DocumentSwitcher__PrimaryButton-']):not([data-compact-room] *),
-    :root:root body [role='group'][aria-label='Calendar view'] button:not([data-compact-room] *) {
-      height: auto;
-      min-height: 44px;
-      padding-inline: 14px;
-    }
-    :root:root body :is(input:not([type='checkbox'], [type='radio'], [type='hidden'], [type='file'], [type='color']), select, textarea):not([data-compact-room] *) {
-      min-height: 44px;
-    }
-    :root:root body :is(input:not([type='checkbox'], [type='radio'], [type='hidden'], [type='file'], [type='color']), textarea):not([data-compact-room] *) {
-      font-size: max(16px, 1em);
-    }
-    :root:root body input:is([type='checkbox'], [type='radio']):not([data-compact-room] *) {
-      width: 20px;
-      height: 20px;
-      margin: 0;
-    }
-    :root:root body label:has(> input:is([type='checkbox'], [type='radio'])):not([data-compact-room] *) {
-      min-height: 44px;
-      align-items: center;
-    }
+    ${touchTargets(':root:root')}
   }
+  ${touchTargets(":root:root[data-embed='mobile']")}
+
+  /* Embedded in PureMobile the host draws the app's name: no wordmark row, even before the frame hears it. */
+  :root[data-embed='mobile'] body [data-app] > header:not([data-calendar-mobile-bar]) { display: none; }
+
+  /* The phone layout never scrolls sideways. */
+  :root:has([data-mobile-layout]) body,
+  :root:has([data-mobile-layout]) #root { overflow-x: hidden; }
 
   /* Held in a page (compact-in-room.css) with a fine pointer, the compact measure stands. With a finger on it, the
      controls grow to 44px. Kept here because compact-in-room.css holds only selectors that start from the frame. */
