@@ -13,6 +13,7 @@ import {
   isDraftEvent,
   isValidTimeZone,
   parseEventBoundMs,
+  removeEventWithTombstone,
   systemTimeZone,
 } from './calendarModel'
 
@@ -151,6 +152,16 @@ export interface AcceptedTaskSnapshot {
   scheduledStart?: string
   scheduledEnd?: string
   syncState: CalendarTask['syncState']
+  appliedStart: string
+  appliedEnd: string
+}
+
+export interface AcceptedEventFingerprint {
+  id: string
+  calendarId: string
+  title: string
+  startsAt: string
+  endsAt: string
 }
 
 export interface AcceptedTimeblockBatch {
@@ -158,6 +169,7 @@ export interface AcceptedTimeblockBatch {
   acceptedAt: string
   proposalIds: string[]
   createdEventIds: string[]
+  createdEvents?: AcceptedEventFingerprint[]
   previousTasks: AcceptedTaskSnapshot[]
 }
 
@@ -335,12 +347,15 @@ export function computeFreeSlots(
   for (const ev of expanded) {
     if (ev.status === 'cancelled' || ev.busyStatus === 'free') continue
     if (ev.allDay) {
+      // Resolve ISO-backed all-day dates in the event's own timezone so a
+      // Dec 3 Tokyo all-day event never shifts to Dec 2 in Los Angeles.
+      const evZone = isValidTimeZone(ev.timeZone) ? ev.timeZone : safeZone
       const startKey = BARE_DATE_RE.test(ev.startsAt.trim())
         ? ev.startsAt.trim()
-        : dateKeyInTimeZone(ev.startsAt, safeZone)
+        : dateKeyInTimeZone(ev.startsAt, evZone)
       const endKeyRaw = BARE_DATE_RE.test(ev.endsAt.trim())
         ? ev.endsAt.trim()
-        : dateKeyInTimeZone(ev.endsAt, safeZone)
+        : dateKeyInTimeZone(ev.endsAt, evZone)
       const startMs = Date.parse(instantFromZonedWallTime(startKey, 0, 0, safeZone))
       const endKey = endKeyRaw > startKey ? endKeyRaw : addDaysToDateKey(startKey, 1)
       const endMs = Date.parse(instantFromZonedWallTime(endKey, 0, 0, safeZone))
@@ -550,6 +565,7 @@ export function generateAutoTimeblockPlan(
 
   const proposals: ProposedTimeblock[] = []
   const unschedulable: UnschedulableTask[] = []
+  const usedProposalIds = new Set<string>()
 
   const lunchStartMin = config.lunchStartMinutes
   const lunchEndMin = config.lunchEndMinutes
@@ -642,8 +658,16 @@ export function generateAutoTimeblockPlan(
       }
       workingPool.splice(match.index, 1, ...replacements)
 
+      let proposalId = `${batchId}_${req.id}`
+      let suffix = 2
+      while (usedProposalIds.has(proposalId)) {
+        proposalId = `${batchId}_${req.id}_${suffix}`
+        suffix += 1
+      }
+      usedProposalIds.add(proposalId)
+
       proposals.push({
-        id: `${batchId}_${req.id}`,
+        id: proposalId,
         batchId,
         requestId: req.id,
         title: req.title.trim(),
@@ -794,6 +818,14 @@ export function resolveTimeblockCalendarId(
   ) {
     return preferredCalendarId
   }
+  const visibleFocus = store.calendars.find(
+    c => c.visible && isPersonalEditable(c) && c.name.toLowerCase().includes('focus'),
+  )
+  if (visibleFocus) return visibleFocus.id
+  const visiblePersonal = store.calendars.find(
+    c => c.visible && isPersonalEditable(c),
+  )
+  if (visiblePersonal) return visiblePersonal.id
   const focusCal = store.calendars.find(
     c => isPersonalEditable(c) && c.name.toLowerCase().includes('focus'),
   )
@@ -845,6 +877,7 @@ export function proposalOverlapsLiveEvents(
   proposal: Pick<ProposedTimeblock, 'startsAt' | 'endsAt'>,
   store: CalendarStore,
   timeZone: string,
+  destinationCalendarId?: string | null,
 ): boolean {
   const safeZone = isValidTimeZone(timeZone) ? timeZone : systemTimeZone()
   const pStart = Date.parse(proposal.startsAt)
@@ -852,23 +885,25 @@ export function proposalOverlapsLiveEvents(
   if (!Number.isFinite(pStart) || !Number.isFinite(pEnd) || pEnd <= pStart) {
     return false
   }
-  const visibleCalIds = new Set(store.calendars.filter(c => c.visible).map(c => c.id))
+  const checkedCalIds = new Set(store.calendars.filter(c => c.visible).map(c => c.id))
+  if (destinationCalendarId) checkedCalIds.add(destinationCalendarId)
   const windowStart = new Date(pStart - 24 * 60 * 60_000).toISOString()
   const windowEnd = new Date(pEnd + 24 * 60 * 60_000).toISOString()
   const expanded = eventsInRange(
-    store.events.filter(e => visibleCalIds.has(e.calendarId)),
+    store.events.filter(e => checkedCalIds.has(e.calendarId)),
     windowStart,
     windowEnd,
   )
   for (const ev of expanded) {
     if (ev.status === 'cancelled' || ev.busyStatus === 'free') continue
     if (ev.allDay) {
+      const evZone = isValidTimeZone(ev.timeZone) ? ev.timeZone : safeZone
       const startKey = BARE_DATE_RE.test(ev.startsAt.trim())
         ? ev.startsAt.trim()
-        : dateKeyInTimeZone(ev.startsAt, safeZone)
+        : dateKeyInTimeZone(ev.startsAt, evZone)
       const endKeyRaw = BARE_DATE_RE.test(ev.endsAt.trim())
         ? ev.endsAt.trim()
-        : dateKeyInTimeZone(ev.endsAt, safeZone)
+        : dateKeyInTimeZone(ev.endsAt, evZone)
       const s = Date.parse(instantFromZonedWallTime(startKey, 0, 0, safeZone))
       const endKey = endKeyRaw > startKey ? endKeyRaw : addDaysToDateKey(startKey, 1)
       const e = Date.parse(instantFromZonedWallTime(endKey, 0, 0, safeZone))
@@ -911,6 +946,7 @@ export function commitApprovedTimeblocks(
 
   const createdEvents: CalendarEvent[] = []
   const createdEventIds: string[] = []
+  const createdEventFingerprints: AcceptedEventFingerprint[] = []
   const conflictedIds: string[] = []
   const previousTaskSnapshots: AcceptedTaskSnapshot[] = []
   const snapshottedTaskIds = new Set<string>()
@@ -921,12 +957,12 @@ export function commitApprovedTimeblocks(
   let workingStore = store
 
   for (const proposal of toCommit) {
-    if (proposalOverlapsLiveEvents(proposal, workingStore, timeZone)) {
+    const calendarId = resolveTimeblockCalendarId(workingStore, proposal.calendarId)
+    if (!calendarId) continue
+    if (proposalOverlapsLiveEvents(proposal, workingStore, timeZone, calendarId)) {
       conflictedIds.push(proposal.id)
       continue
     }
-    const calendarId = resolveTimeblockCalendarId(workingStore, proposal.calendarId)
-    if (!calendarId) continue
     const draft = proposedTimeblockToDraftEvent(proposal, calendarId, timeZone)
     const event: CalendarEvent =
       mode === 'active'
@@ -939,6 +975,13 @@ export function commitApprovedTimeblocks(
         : draft
     createdEvents.push(event)
     createdEventIds.push(event.id)
+    createdEventFingerprints.push({
+      id: event.id,
+      calendarId: event.calendarId,
+      title: event.title,
+      startsAt: event.startsAt,
+      endsAt: event.endsAt,
+    })
     committedById.set(proposal.id, event.id)
     workingStore = {
       ...workingStore,
@@ -956,6 +999,8 @@ export function commitApprovedTimeblocks(
           scheduledStart: existingTask.scheduledStart,
           scheduledEnd: existingTask.scheduledEnd,
           syncState: existingTask.syncState,
+          appliedStart: proposal.startsAt,
+          appliedEnd: proposal.endsAt,
         })
       }
       nextTasks = nextTasks.map(task =>
@@ -1000,6 +1045,7 @@ export function commitApprovedTimeblocks(
       acceptedAt: new Date().toISOString(),
       proposalIds: Array.from(committedById.keys()),
       createdEventIds,
+      createdEvents: createdEventFingerprints,
       previousTasks: previousTaskSnapshots,
     },
     conflictedIds,
@@ -1021,10 +1067,11 @@ export function rejectProposedTimeblock(
 }
 
 /**
- * Undo a previously accepted timeblock batch: removes the created events,
- * restores ONLY scheduling metadata on the exact tasks touched by the batch
- * (preserving any unrelated task renames/completions), and returns proposals
- * to `'proposed'`.
+ * Undo a previously accepted timeblock batch: removes the created events
+ * (using `removeEventWithTombstone` + fingerprint matching so Google-synced
+ * provider-ID replacements are also tombstoned and deleted on next sync),
+ * restores ONLY scheduling metadata on untouched linked tasks (preserving
+ * unrelated edits or later task reschedules), and returns proposals to `'proposed'`.
  */
 export function undoAcceptedTimeblockBatch(
   store: CalendarStore,
@@ -1038,10 +1085,42 @@ export function undoAcceptedTimeblockBatch(
   const restoreProposalIds = new Set(batch.proposalIds)
   const previousTaskMap = new Map(batch.previousTasks.map(t => [t.id, t]))
 
-  const nextEvents = store.events.filter(event => !removeEventIds.has(event.id))
-  const nextTasks = store.tasks.map(task => {
+  // Match by exact ID first, then by fingerprint for events whose local ID was
+  // replaced with a provider `g:` ID after Google sync.
+  const matchedIds = new Set<string>()
+  for (const ev of store.events) {
+    if (removeEventIds.has(ev.id)) {
+      matchedIds.add(ev.id)
+    }
+  }
+  for (const fp of batch.createdEvents ?? []) {
+    if (matchedIds.has(fp.id)) continue
+    const syncedMatch = store.events.find(
+      ev =>
+        !matchedIds.has(ev.id) &&
+        ev.calendarId === fp.calendarId &&
+        ev.title === fp.title &&
+        Date.parse(ev.startsAt) === Date.parse(fp.startsAt) &&
+        Date.parse(ev.endsAt) === Date.parse(fp.endsAt),
+    )
+    if (syncedMatch) matchedIds.add(syncedMatch.id)
+  }
+
+  let nextStore: CalendarStore = store
+  for (const eventId of matchedIds) {
+    nextStore = removeEventWithTombstone(nextStore, eventId)
+  }
+
+  const nextTasks = nextStore.tasks.map(task => {
     const prev = previousTaskMap.get(task.id)
     if (!prev) return task
+    // Preserve any newer reschedule the user made after Accept
+    if (
+      task.scheduledStart !== prev.appliedStart ||
+      task.scheduledEnd !== prev.appliedEnd
+    ) {
+      return task
+    }
     return {
       ...task,
       scheduledStart: prev.scheduledStart,
@@ -1062,8 +1141,7 @@ export function undoAcceptedTimeblockBatch(
 
   return {
     store: {
-      ...store,
-      events: nextEvents,
+      ...nextStore,
       tasks: nextTasks,
     },
     proposals: nextProposals,
@@ -1071,11 +1149,24 @@ export function undoAcceptedTimeblockBatch(
 }
 
 /**
- * Convert open, unscheduled CalendarTasks from the store into TimeblockRequests.
+ * Convert open CalendarTasks from the store into TimeblockRequests.
+ * Skips tasks that already have an active non-cancelled linked event in `events`
+ * so regenerating a plan never double-books an accepted task.
  */
-export function openStoreTasksToRequests(tasks: readonly CalendarTask[]): TimeblockRequest[] {
+export function openStoreTasksToRequests(
+  tasks: readonly CalendarTask[],
+  events: readonly CalendarEvent[] = [],
+): TimeblockRequest[] {
+  const bookedTaskIds = new Set<string>()
+  for (const ev of events) {
+    if (ev.status === 'cancelled' || isDraftEvent(ev)) continue
+    for (const item of ev.linkedItems) {
+      if (item.type === 'task') bookedTaskIds.add(item.id)
+    }
+  }
+
   return tasks
-    .filter(task => task.status === 'open')
+    .filter(task => task.status === 'open' && !bookedTaskIds.has(task.id))
     .map(task => {
       let durationMinutes = 45
       if (task.scheduledStart && task.scheduledEnd) {
@@ -1114,12 +1205,15 @@ export interface CrossAppProposalItem {
 
 /**
  * Normalize imported cross-app proposals (from PureTasks or PureMail local outbox).
+ * Namespaces IDs by sourceApp + ensures uniqueness so items with identical IDs
+ * from different apps never collide on Accept.
  */
 export function normalizeCrossAppProposals(
   items: readonly CrossAppProposalItem[],
   defaultSource = 'PureTasks',
 ): TimeblockRequest[] {
   const out: TimeblockRequest[] = []
+  const seenIds = new Set<string>()
   items.forEach((item, index) => {
     const title = typeof item.title === 'string' ? item.title.trim() : ''
     if (!title) return
@@ -1138,15 +1232,25 @@ export function normalizeCrossAppProposals(
       item.preferredWindow === 'morning' || item.preferredWindow === 'afternoon'
         ? item.preferredWindow
         : 'any'
+    const sourceLabel = item.sourceApp?.trim() || defaultSource
+    const sourceSlug = sourceLabel.toLowerCase().replace(/[^a-z0-9]+/g, '_') || 'import'
+    const rawId = item.id?.trim() || `${index}_${Math.abs(hashString(title))}`
+    let uniqueId = `${sourceSlug}_${rawId}`
+    let counter = 2
+    while (seenIds.has(uniqueId)) {
+      uniqueId = `${sourceSlug}_${rawId}_${counter}`
+      counter += 1
+    }
+    seenIds.add(uniqueId)
     out.push({
-      id: item.id?.trim() || `import_${index}_${Math.abs(hashString(title))}`,
+      id: uniqueId,
       title,
       durationMinutes: rawDuration,
       priority,
       deadline: item.deadline?.trim() || undefined,
       preferredWindow,
       kind: 'imported',
-      sourceLabel: item.sourceApp?.trim() || defaultSource,
+      sourceLabel,
       notes: item.notes?.trim() || undefined,
     })
   })

@@ -4367,13 +4367,13 @@ export function PureCalendarShell({
 
   const combinedTimeblockRequests = useMemo<TimeblockRequest[]>(() => {
     const dismissed = new Set(dismissedTaskRequestIds)
-    const fromStore = openStoreTasksToRequests(store.tasks).filter(
+    const fromStore = openStoreTasksToRequests(store.tasks, store.events).filter(
       req => !dismissed.has(req.id),
     )
     const seen = new Set(fromStore.map(r => r.id))
     const extras = customTimeblockRequests.filter(req => !seen.has(req.id))
     return [...fromStore, ...extras]
-  }, [store.tasks, dismissedTaskRequestIds, customTimeblockRequests])
+  }, [store.tasks, store.events, dismissedTaskRequestIds, customTimeblockRequests])
 
   const runTimeblockProposalEngine = useCallback(
     (
@@ -4429,6 +4429,7 @@ export function PureCalendarShell({
         const dismissed = new Set(dismissedTaskRequestIds)
         const fromStore = openStoreTasksToRequests(
           latestStoreRef.current.tasks,
+          latestStoreRef.current.events,
         ).filter(req => !dismissed.has(req.id))
         const seen = new Set(fromStore.map(r => r.id))
         const merged = [...fromStore, ...next.filter(r => !seen.has(r.id))]
@@ -4626,6 +4627,7 @@ export function PureCalendarShell({
       }
       const fromStore = openStoreTasksToRequests(
         latestStoreRef.current.tasks,
+        latestStoreRef.current.events,
       ).filter(req => !dismissed.has(req.id))
       const seen = new Set(fromStore.map(r => r.id))
       const recomputedRequests = [
@@ -6704,7 +6706,8 @@ export function PureCalendarShell({
                       </AutoTimeblockGhostBlock>
                     )
                   })}
-                {nlpParsedPreview &&
+                {!mobile &&
+                  nlpParsedPreview &&
                   nlpParsedPreview.date === key &&
                   (() => {
                     const startMin = minutesFromIso(

@@ -254,12 +254,16 @@ export function parseNlpEvent(
       dateKey = isoMatch[1]!
       explicitDate = true
       working = stripSpan(working, isoMatch.index, isoMatch[0].length)
+    } else {
+      warnings.push(`Invalid date "${isoMatch[1]}" — defaulting to ${dateKey}.`)
+      working = stripSpan(working, isoMatch.index, isoMatch[0].length)
     }
   }
 
   // 2. Extract duration (`for 90m`, `for 1.5h`, `for 1h 30m`, `for 2 hours`, or standalone `90m` / `45min` / `1.5h`)
+  // Guard against matching substrings inside email addresses (e.g. `alex+45m@example.com`).
   const compoundDurMatch = working.match(
-    /\b(?:for\s+)?(\d+)\s*(?:h|hr|hrs|hour|hours)\s*(\d+)\s*(?:m|min|mins|minute|minutes)\b/i,
+    /(?<![A-Za-z0-9._%+-])\b(?:for\s+)?(\d+)\s*(?:h|hr|hrs|hour|hours)\s*(\d+)\s*(?:m|min|mins|minute|minutes)\b(?!\S*@)/i,
   )
   if (compoundDurMatch && compoundDurMatch.index !== undefined) {
     const hrs = Number(compoundDurMatch[1])
@@ -272,7 +276,7 @@ export function parseNlpEvent(
     }
   } else {
     const simpleDurMatch = working.match(
-      /\b(?:for\s+)?(\d+(?:\.\d+)?)\s*(hours?|hrs?|h|minutes?|mins?|m)\b/i,
+      /(?<![A-Za-z0-9._%+-])\b(?:for\s+)?(\d+(?:\.\d+)?)\s*(hours?|hrs?|h|minutes?|mins?|m)\b(?!\S*@)/i,
     )
     if (simpleDurMatch && simpleDurMatch.index !== undefined) {
       const value = Number(simpleDurMatch[1])
@@ -626,12 +630,13 @@ export function detectNlpEventConflicts(
   return expanded.filter(ev => {
     if (ev.status === 'cancelled' || ev.busyStatus === 'free') return false
     if (ev.allDay) {
+      const evZone = isValidTimeZone(ev.timeZone) ? ev.timeZone : safeZone
       const startKey = BARE_DATE_RE.test(ev.startsAt.trim())
         ? ev.startsAt.trim()
-        : dateKeyInTimeZone(ev.startsAt, safeZone)
+        : dateKeyInTimeZone(ev.startsAt, evZone)
       const endKeyRaw = BARE_DATE_RE.test(ev.endsAt.trim())
         ? ev.endsAt.trim()
-        : dateKeyInTimeZone(ev.endsAt, safeZone)
+        : dateKeyInTimeZone(ev.endsAt, evZone)
       const evStart = Date.parse(instantFromZonedWallTime(startKey, 0, 0, safeZone))
       const endKey = endKeyRaw > startKey ? endKeyRaw : addDaysToDateKey(startKey, 1)
       const evEnd = Date.parse(instantFromZonedWallTime(endKey, 0, 0, safeZone))

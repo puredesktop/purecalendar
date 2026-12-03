@@ -249,5 +249,46 @@ describe('nlpEventParser', () => {
     expect(nextSlot).not.toBeNull()
     expect(nextSlot!.date).toBe('2026-12-07')
     expect(nextSlot!.startTime).toBe('09:00')
+
+    // Invalid ISO date warns explicitly instead of silently defaulting to high-confidence today
+    const invalidIso = parseNlpEvent('Review 2027-02-29 2pm', {
+      now: NOW,
+      timeZone: TZ,
+    })!
+    expect(invalidIso.warnings.some(w => w.includes('Invalid date'))).toBe(true)
+
+    // Email with duration-like plus tag (`alex+45m@example.com`) keeps email intact
+    const plusEmail = parseNlpEvent('Review tomorrow 2pm with alex+45m@example.com', {
+      now: NOW,
+      timeZone: TZ,
+    })!
+    expect(plusEmail.durationMinutes).toBe(30) // 45m inside email NOT consumed as duration!
+    expect(plusEmail.attendees).toEqual([
+      { name: 'Alex+45m', email: 'alex+45m@example.com' },
+    ])
+
+    // Cross-timezone ISO-backed all-day event (Dec 3 in Asia/Tokyo) still blocks Dec 3 in LA
+    const tokyoOooStore = calendarFixture()
+    tokyoOooStore.events = [
+      {
+        ...tokyoOooStore.events[0]!,
+        id: 'tokyo_ooo',
+        title: 'Tokyo Holiday',
+        startsAt: instantFromZonedWallTime('2026-12-03', 0, 0, 'Asia/Tokyo'),
+        endsAt: instantFromZonedWallTime('2026-12-04', 0, 0, 'Asia/Tokyo'),
+        timeZone: 'Asia/Tokyo',
+        allDay: true,
+        busyStatus: 'busy',
+        status: 'confirmed',
+        recurrenceRule: undefined,
+      },
+    ]
+    const laDec3 = parseNlpEvent('Sync 2026-12-03 10am-11am', {
+      now: NOW,
+      timeZone: TZ,
+    })!
+    expect(detectNlpEventConflicts(laDec3, tokyoOooStore, TZ).map(e => e.id)).toEqual([
+      'tokyo_ooo',
+    ])
   })
 })

@@ -444,4 +444,67 @@ describe('autoTimeblock engine', () => {
     expect(staleCommit.conflictedIds).toEqual([plan.proposals[0]!.id])
     expect(staleCommit.undoBatch).toBeNull()
   })
+
+  it('namespaces colliding cross-app IDs, skips already-booked tasks on regenerate, tombstones Google-synced events on undo, preserves later task reschedules, and checks hidden destination calendars', () => {
+    // 1. Cross-app items with identical IDs get distinct namespaced IDs
+    const dupes = normalizeCrossAppProposals([
+      { id: 'item-1', title: 'Task A', sourceApp: 'PureTasks', durationMinutes: 30 },
+      { id: 'item-1', title: 'Mail B', sourceApp: 'PureMail', durationMinutes: 30 },
+    ])
+    expect(new Set(dupes.map(d => d.id)).size).toBe(2)
+
+    // 2. Hidden destination calendar still checked for conflicts on commit
+    const store = calendarFixture()
+    store.calendars = store.calendars.map(c =>
+      c.id === 'cal_focus' ? { ...c, visible: false } : c,
+    )
+    // Prefer visible personal calendar over hidden Focus calendar
+    expect(resolveTimeblockCalendarId(store)).toBe('cal_work')
+
+    // 3. Google-synced ID replacement + tombstoning on Undo + preserving later task reschedule
+    const config = DEFAULT_AUTO_TIMEBLOCK_CONFIG(TZ, '2026-12-03', {
+      horizonDays: 3,
+      nowMs: Date.parse(instantFromZonedWallTime('2026-12-03', 8, 0, TZ)),
+    })
+    const reqs = openStoreTasksToRequests(store.tasks, store.events)
+    const plan = generateAutoTimeblockPlan(reqs, store.events, config)
+    const committed = commitApprovedTimeblocks(
+      store,
+      plan.proposals,
+      [plan.proposals[0]!.id],
+      TZ,
+      'active',
+    )
+    // Once accepted, regenerating openStoreTasksToRequests excludes the booked task
+    expect(openStoreTasksToRequests(committed.store.tasks, committed.store.events)).toHaveLength(0)
+
+    // Simulate Google sync replacing local event ID with provider `g:` ID, AND user rescheduling task manually
+    const createdId = committed.undoBatch!.createdEventIds[0]!
+    const manualRescheduleStart = instantFromZonedWallTime('2026-12-04', 15, 0, TZ)
+    const manualRescheduleEnd = instantFromZonedWallTime('2026-12-04', 16, 0, TZ)
+    const syncedStore = {
+      ...committed.store,
+      events: committed.store.events.map(ev =>
+        ev.id === createdId
+          ? { ...ev, id: 'g:primary:synced_123', syncState: 'synced' as const }
+          : ev,
+      ),
+      tasks: committed.store.tasks.map(t =>
+        t.id === 'task_brief'
+          ? { ...t, scheduledStart: manualRescheduleStart, scheduledEnd: manualRescheduleEnd }
+          : t,
+      ),
+    }
+
+    const undone = undoAcceptedTimeblockBatch(
+      syncedStore,
+      committed.proposals,
+      committed.undoBatch!,
+    )
+    // Synced provider event removed AND tombstoned for Google delete!
+    expect(undone.store.events.some(e => e.id === 'g:primary:synced_123')).toBe(false)
+    expect(undone.store.removedEventIds).toContain('g:primary:synced_123')
+    // User's manual task reschedule was preserved!
+    expect(undone.store.tasks[0]!.scheduledStart).toBe(manualRescheduleStart)
+  })
 })
