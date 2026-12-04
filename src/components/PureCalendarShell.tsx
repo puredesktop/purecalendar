@@ -95,6 +95,7 @@ import {
   normalizeCrossAppProposals,
   openStoreTasksToRequests,
   proposalOverlapsLiveEvents,
+  proposedTimeblockToDraftEvent,
   rejectProposedTimeblock,
   resolveTimeblockCalendarId,
   undoAcceptedTimeblockBatch,
@@ -4420,22 +4421,74 @@ export function PureCalendarShell({
   effectiveTimeblockConfigRef.current = effectiveTimeblockConfig
   const dismissedTaskRequestIdsRef = useRef(dismissedTaskRequestIds)
   dismissedTaskRequestIdsRef.current = dismissedTaskRequestIds
+  const autoTimeblockPlanRef = useRef(autoTimeblockPlan)
+  autoTimeblockPlanRef.current = autoTimeblockPlan
+  const customTimeblockRequestsRef = useRef(customTimeblockRequests)
+  customTimeblockRequestsRef.current = customTimeblockRequests
 
   // Live Cross-App Proposal Bus subscription: incoming PureMail / PureTasks calendar
-  // proposals appear automatically as staged candidate timeblocks (Proposal-First).
+  // proposals appear automatically as staged candidate timeblocks (Proposal-First)
+  // WITHOUT resetting existing user Accept/Reject decisions on other candidates.
   useEffect(() => {
     if (typeof window === 'undefined') return
     const bus = getSharedProposalBus()
 
-    const stageWithCustom = (nextCustom: TimeblockRequest[]) => {
-      const dismissed = new Set(dismissedTaskRequestIdsRef.current)
-      const fromStore = openStoreTasksToRequests(
-        latestStoreRef.current.tasks,
-        latestStoreRef.current.events,
-      ).filter(req => !dismissed.has(req.id))
-      const seen = new Set(fromStore.map(r => r.id))
-      const merged = [...fromStore, ...nextCustom.filter(r => !seen.has(r.id))]
-      runTimeblockProposalEngine(merged, effectiveTimeblockConfigRef.current)
+    const stageNewLiveCandidate = (req: TimeblockRequest) => {
+      const existingPlan = autoTimeblockPlanRef.current
+      const visibleCalIds = new Set(
+        latestStoreRef.current.calendars.filter(c => c.visible).map(c => c.id),
+      )
+      const visibleEvs = latestStoreRef.current.events.filter(e =>
+        visibleCalIds.has(e.calendarId),
+      )
+      if (!existingPlan) {
+        const dismissed = new Set(dismissedTaskRequestIdsRef.current)
+        const fromStore = openStoreTasksToRequests(
+          latestStoreRef.current.tasks,
+          latestStoreRef.current.events,
+        ).filter(r => !dismissed.has(r.id))
+        const seen = new Set(fromStore.map(r => r.id))
+        const nextCustom = customTimeblockRequestsRef.current.some(r => r.id === req.id)
+          ? customTimeblockRequestsRef.current
+          : [req, ...customTimeblockRequestsRef.current]
+        const merged = [...fromStore, ...nextCustom.filter(r => !seen.has(r.id))]
+        runTimeblockProposalEngine(merged, effectiveTimeblockConfigRef.current)
+        return
+      }
+      // Preserve existing decisions & slots: plan ONLY the newly arrived request against busy + existing staged blocks.
+      const syntheticBusy: CalendarEvent[] = existingPlan.proposals
+        .filter(p => p.status === 'proposed' || p.status === 'accepted')
+        .map(p => ({
+          ...proposedTimeblockToDraftEvent(
+            p,
+            p.calendarId ?? 'personal',
+            existingPlan.config.timeZone,
+          ),
+          id: `staged_busy_${p.id}`,
+          lifecycle: 'active' as const,
+        }))
+      const deltaPlan = generateAutoTimeblockPlan(
+        [req],
+        [...visibleEvs, ...syntheticBusy],
+        { ...effectiveTimeblockConfigRef.current, nowMs: Date.now() },
+        { includeFocusDefense: false },
+      )
+      setAutoTimeblockPlan(prev => {
+        if (!prev) return deltaPlan
+        const alreadyHasProposal = prev.proposals.some(
+          p => p.busEnvelopeId === req.busEnvelopeId || p.requestId === req.id,
+        )
+        const alreadyHasUnsched = prev.unschedulable.some(
+          u => u.request.busEnvelopeId === req.busEnvelopeId || u.request.id === req.id,
+        )
+        return {
+          ...prev,
+          proposals: alreadyHasProposal ? prev.proposals : [...deltaPlan.proposals, ...prev.proposals],
+          unschedulable: alreadyHasUnsched
+            ? prev.unschedulable
+            : [...deltaPlan.unschedulable, ...prev.unschedulable],
+        }
+      })
     }
 
     const unsubscribe = bus.subscribe(
@@ -4449,14 +4502,13 @@ export function PureCalendarShell({
           if (!req) return
           setCustomTimeblockRequests(prev => {
             if (prev.some(r => r.id === req.id)) return prev
-            const next = [req, ...prev]
-            stageWithCustom(next)
-            return next
+            return [req, ...prev]
           })
+          stageNewLiveCandidate(req)
           return
         }
 
-        // Revoked (sender Undo) or decided on another device -> remove pending candidate cleanly
+        // Revoked (sender Undo) or decided on another device -> remove pending candidate & unschedulable entry cleanly
         const busReqId = `bus_${env.id}`
         setCustomTimeblockRequests(prev => prev.filter(r => r.id !== busReqId))
         setAutoTimeblockPlan(prev =>
@@ -4466,6 +4518,9 @@ export function PureCalendarShell({
                 proposals: prev.proposals.filter(
                   p => !(p.busEnvelopeId === env.id && p.status === 'proposed'),
                 ),
+                unschedulable: prev.unschedulable.filter(
+                  u => u.request.busEnvelopeId !== env.id && u.request.id !== busReqId,
+                ),
               }
             : prev,
         )
@@ -4473,14 +4528,15 @@ export function PureCalendarShell({
       { targetApp: 'purecalendar', status: 'all' },
     )
 
-    void bus.syncFromCloud({ targetApp: 'purecalendar', status: 'pending' })
+    void bus.syncFromCloud({ targetApp: 'purecalendar', status: 'all' })
     return unsubscribe
   }, [runTimeblockProposalEngine])
 
-  // If live pending bus proposals already existed on boot, auto-stage them when Auto-Timeblock opens
+  // When Auto-Timeblock opens, refresh cloud proposals and auto-stage any live pending bus items
   useEffect(() => {
-    if (!autoTimeblockOpen || autoTimeblockPlan) return
-    if (customTimeblockRequests.some(req => Boolean(req.busEnvelopeId))) {
+    if (!autoTimeblockOpen) return
+    void getSharedProposalBus().syncFromCloud({ targetApp: 'purecalendar', status: 'all' })
+    if (!autoTimeblockPlan && customTimeblockRequests.some(req => Boolean(req.busEnvelopeId))) {
       runTimeblockProposalEngine(combinedTimeblockRequests, effectiveTimeblockConfig)
     }
   }, [
@@ -4497,10 +4553,18 @@ export function PureCalendarShell({
   }, [])
 
   const handleRemoveTimeblockRequest = useCallback((requestId: string) => {
+    const removed = customTimeblockRequestsRef.current.find(r => r.id === requestId)
     setCustomTimeblockRequests(prev => prev.filter(r => r.id !== requestId))
     setDismissedTaskRequestIds(prev =>
       prev.includes(requestId) ? prev : [...prev, requestId],
     )
+    if (removed?.busEnvelopeId) {
+      void getSharedProposalBus().decide(removed.busEnvelopeId, 'dismiss')
+      recordUserOperation(
+        'calendar.proposal.dismiss',
+        `Dismissed cross-app calendar proposal “${removed.title}”`,
+      )
+    }
   }, [])
 
   const handleImportCrossAppProposals = useCallback(
@@ -4534,6 +4598,19 @@ export function PureCalendarShell({
   const handleCommitProposals = useCallback(
     (proposalIds: string[], mode: 'active' | 'draft') => {
       if (!autoTimeblockPlan || proposalIds.length === 0) return
+      const bus = getSharedProposalBus()
+      // Claim/verify bus-backed proposals are still pending before creating calendar events.
+      const eligibleIds = proposalIds.filter(id => {
+        const prop = autoTimeblockPlan.proposals.find(p => p.id === id)
+        if (!prop) return false
+        if (!prop.busEnvelopeId) return true
+        const latestEnv = bus.getById(prop.busEnvelopeId)
+        return !latestEnv || latestEnv.status === 'pending'
+      })
+      if (eligibleIds.length === 0) {
+        setDraftError('Selected cross-app proposal was already revoked or handled on another device.')
+        return
+      }
       // Never auto-publish private tasks/notes to a shared team calendar:
       // ensure a personal/local writable calendar exists before committing.
       const baseStore = resolveTimeblockCalendarId(latestStoreRef.current)
@@ -4542,7 +4619,7 @@ export function PureCalendarShell({
       const result = commitApprovedTimeblocks(
         baseStore,
         autoTimeblockPlan.proposals,
-        proposalIds,
+        eligibleIds,
         displayTimeZone,
         mode,
       )
@@ -4554,7 +4631,6 @@ export function PureCalendarShell({
         setLastAcceptedBatch(result.undoBatch)
         // Propagate acceptance back to the Cross-App Proposal Bus for any live bus candidates
         const committedSet = new Set(result.undoBatch.proposalIds)
-        const bus = getSharedProposalBus()
         for (const proposal of autoTimeblockPlan.proposals) {
           if (committedSet.has(proposal.id) && proposal.busEnvelopeId) {
             void bus.decide(proposal.busEnvelopeId, 'accept')
@@ -4598,35 +4674,50 @@ export function PureCalendarShell({
   }, [autoTimeblockPlan, handleCommitProposals])
 
   const handleRejectTimeblock = useCallback((proposalId: string) => {
-    setAutoTimeblockPlan(prev => {
-      if (!prev) return prev
-      const target = prev.proposals.find(p => p.id === proposalId)
-      if (target?.busEnvelopeId) {
-        void getSharedProposalBus().decide(target.busEnvelopeId, 'dismiss')
-      }
-      return {
-        ...prev,
-        proposals: rejectProposedTimeblock(prev.proposals, proposalId),
-      }
-    })
+    const currentPlan = autoTimeblockPlanRef.current
+    const target = currentPlan?.proposals.find(p => p.id === proposalId && p.status === 'proposed')
+    setAutoTimeblockPlan(prev =>
+      prev
+        ? {
+            ...prev,
+            proposals: rejectProposedTimeblock(prev.proposals, proposalId),
+          }
+        : prev,
+    )
+    if (target?.busEnvelopeId) {
+      void getSharedProposalBus().decide(target.busEnvelopeId, 'dismiss')
+      recordUserOperation(
+        'calendar.proposal.dismiss',
+        `Dismissed cross-app calendar proposal “${target.title}”`,
+      )
+    }
   }, [])
 
   const handleRejectAllTimeblocks = useCallback(() => {
-    setAutoTimeblockPlan(prev => {
-      if (!prev) return prev
+    const currentPlan = autoTimeblockPlanRef.current
+    const busTargets = (currentPlan?.proposals ?? []).filter(
+      p => p.status === 'proposed' && Boolean(p.busEnvelopeId),
+    )
+    setAutoTimeblockPlan(prev =>
+      prev
+        ? {
+            ...prev,
+            proposals: prev.proposals.map(p =>
+              p.status === 'proposed' ? { ...p, status: 'rejected' as const } : p,
+            ),
+          }
+        : prev,
+    )
+    if (busTargets.length > 0) {
       const bus = getSharedProposalBus()
-      for (const p of prev.proposals) {
-        if (p.status === 'proposed' && p.busEnvelopeId) {
-          void bus.decide(p.busEnvelopeId, 'dismiss')
-        }
+      for (const target of busTargets) {
+        if (target.busEnvelopeId) void bus.decide(target.busEnvelopeId, 'dismiss')
       }
-      return {
-        ...prev,
-        proposals: prev.proposals.map(p =>
-          p.status === 'proposed' ? { ...p, status: 'rejected' as const } : p,
-        ),
-      }
-    })
+      recordUserOperation(
+        'calendar.proposal.dismiss',
+        `Dismissed ${busTargets.length} cross-app calendar proposal(s)`,
+      )
+    }
   }, [])
 
   const handleUndoLastTimeblockAccept = useCallback(() => {
@@ -4640,6 +4731,14 @@ export function PureCalendarShell({
     setAutoTimeblockPlan(prev =>
       prev ? { ...prev, proposals: result.proposals } : prev,
     )
+    // Reopen bus-backed proposals so the shared bus reflects that the acceptance was undone
+    const undoneIds = new Set(lastAcceptedBatch.proposalIds)
+    const bus = getSharedProposalBus()
+    for (const prop of autoTimeblockPlan?.proposals ?? []) {
+      if (undoneIds.has(prop.id) && prop.busEnvelopeId) {
+        void bus.reopen(prop.busEnvelopeId)
+      }
+    }
     setLastAcceptedBatch(null)
     recordUserOperation(
       'calendar.event.undo',

@@ -1295,8 +1295,28 @@ export function envelopeToTimeblockRequest(
   let preferredWindow: PreferredWindow =
     rawWindow === 'morning' || rawWindow === 'afternoon' ? rawWindow : 'any'
   if (preferredWindow === 'any' && timeHint) {
-    if (/\b(?:am|morning|9|10|11)\b/i.test(timeHint)) preferredWindow = 'morning'
-    else if (/\b(?:pm|afternoon|13|14|15|16)\b/i.test(timeHint)) preferredWindow = 'afternoon'
+    const meridiemMatch = timeHint.match(/\b(\d{1,2})(?::\d{2})?\s*(am|pm)\b/i)
+    if (meridiemMatch) {
+      const hour = Number(meridiemMatch[1])
+      const mer = meridiemMatch[2]!.toLowerCase()
+      if (mer === 'am' && hour >= 6 && hour <= 11) {
+        preferredWindow = 'morning'
+      } else if (mer === 'pm' && (hour === 12 || (hour >= 1 && hour <= 5))) {
+        preferredWindow = 'afternoon'
+      }
+      // Out-of-hours hints like 10:00 PM stay 'any' rather than being misclassified as morning.
+    } else if (/\bmorning\b/i.test(timeHint)) {
+      preferredWindow = 'morning'
+    } else if (/\bafternoon\b/i.test(timeHint)) {
+      preferredWindow = 'afternoon'
+    } else {
+      const hour24Match = timeHint.match(/\b([01]?\d|2[0-3]):[0-5]\d\b/)
+      if (hour24Match) {
+        const h24 = Number(hour24Match[1])
+        if (h24 >= 6 && h24 < 12) preferredWindow = 'morning'
+        else if (h24 >= 12 && h24 <= 17) preferredWindow = 'afternoon'
+      }
+    }
   }
 
   const deadline =
