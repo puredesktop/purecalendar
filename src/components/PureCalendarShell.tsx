@@ -90,6 +90,7 @@ import { NlpQuickAddBar } from './NlpQuickAddBar'
 import {
   commitApprovedTimeblocks,
   DEFAULT_AUTO_TIMEBLOCK_CONFIG,
+  envelopeToTimeblockRequest,
   generateAutoTimeblockPlan,
   normalizeCrossAppProposals,
   openStoreTasksToRequests,
@@ -104,6 +105,7 @@ import {
   type TimeblockRequest,
   type UnschedulableQuickAction,
 } from '../lib/autoTimeblock'
+import { getSharedProposalBus } from '../lib/proposalBus'
 import {
   buildEventFromParsedNlp,
   type ParsedNlpEvent,
@@ -4312,7 +4314,14 @@ export function PureCalendarShell({
   })
   const [customTimeblockRequests, setCustomTimeblockRequests] = useState<
     TimeblockRequest[]
-  >([])
+  >(() => {
+    if (typeof window === 'undefined') return []
+    const bus = getSharedProposalBus()
+    return bus
+      .list({ targetApp: 'purecalendar', status: 'pending' })
+      .map(envelopeToTimeblockRequest)
+      .filter((req): req is TimeblockRequest => req !== null)
+  })
   const [dismissedTaskRequestIds, setDismissedTaskRequestIds] = useState<
     string[]
   >([])
@@ -4320,6 +4329,7 @@ export function PureCalendarShell({
     useState<AutoTimeblockPlan | null>(null)
   const [lastAcceptedBatch, setLastAcceptedBatch] =
     useState<AcceptedTimeblockBatch | null>(null)
+  const [liveBusRevision, setLiveBusRevision] = useState(0)
 
   const crossAppCandidates = useMemo<CrossAppProposalItem[]>(() => {
     if (!autoTimeblockOpen || typeof window === 'undefined') return []
@@ -4346,7 +4356,7 @@ export function PureCalendarShell({
       }
     }
     return collected
-  }, [autoTimeblockOpen])
+  }, [autoTimeblockOpen, liveBusRevision])
 
   const effectiveTimeblockConfig = useMemo<AutoTimeblockConfig>(() => {
     const startKey = dateKeyInTimeZone(anchorDate, displayTimeZone)
@@ -4402,6 +4412,82 @@ export function PureCalendarShell({
     runTimeblockProposalEngine(combinedTimeblockRequests, effectiveTimeblockConfig)
   }, [
     combinedTimeblockRequests,
+    effectiveTimeblockConfig,
+    runTimeblockProposalEngine,
+  ])
+
+  const effectiveTimeblockConfigRef = useRef(effectiveTimeblockConfig)
+  effectiveTimeblockConfigRef.current = effectiveTimeblockConfig
+  const dismissedTaskRequestIdsRef = useRef(dismissedTaskRequestIds)
+  dismissedTaskRequestIdsRef.current = dismissedTaskRequestIds
+
+  // Live Cross-App Proposal Bus subscription: incoming PureMail / PureTasks calendar
+  // proposals appear automatically as staged candidate timeblocks (Proposal-First).
+  useEffect(() => {
+    if (typeof window === 'undefined') return
+    const bus = getSharedProposalBus()
+
+    const stageWithCustom = (nextCustom: TimeblockRequest[]) => {
+      const dismissed = new Set(dismissedTaskRequestIdsRef.current)
+      const fromStore = openStoreTasksToRequests(
+        latestStoreRef.current.tasks,
+        latestStoreRef.current.events,
+      ).filter(req => !dismissed.has(req.id))
+      const seen = new Set(fromStore.map(r => r.id))
+      const merged = [...fromStore, ...nextCustom.filter(r => !seen.has(r.id))]
+      runTimeblockProposalEngine(merged, effectiveTimeblockConfigRef.current)
+    }
+
+    const unsubscribe = bus.subscribe(
+      event => {
+        const env = event.envelope
+        if (env.targetApp !== 'purecalendar') return
+        setLiveBusRevision(r => r + 1)
+
+        if (env.status === 'pending') {
+          const req = envelopeToTimeblockRequest(env)
+          if (!req) return
+          setCustomTimeblockRequests(prev => {
+            if (prev.some(r => r.id === req.id)) return prev
+            const next = [req, ...prev]
+            stageWithCustom(next)
+            return next
+          })
+          return
+        }
+
+        // Revoked (sender Undo) or decided on another device -> remove pending candidate cleanly
+        const busReqId = `bus_${env.id}`
+        setCustomTimeblockRequests(prev => prev.filter(r => r.id !== busReqId))
+        setAutoTimeblockPlan(prev =>
+          prev
+            ? {
+                ...prev,
+                proposals: prev.proposals.filter(
+                  p => !(p.busEnvelopeId === env.id && p.status === 'proposed'),
+                ),
+              }
+            : prev,
+        )
+      },
+      { targetApp: 'purecalendar', status: 'all' },
+    )
+
+    void bus.syncFromCloud({ targetApp: 'purecalendar', status: 'pending' })
+    return unsubscribe
+  }, [runTimeblockProposalEngine])
+
+  // If live pending bus proposals already existed on boot, auto-stage them when Auto-Timeblock opens
+  useEffect(() => {
+    if (!autoTimeblockOpen || autoTimeblockPlan) return
+    if (customTimeblockRequests.some(req => Boolean(req.busEnvelopeId))) {
+      runTimeblockProposalEngine(combinedTimeblockRequests, effectiveTimeblockConfig)
+    }
+  }, [
+    autoTimeblockOpen,
+    autoTimeblockPlan,
+    combinedTimeblockRequests,
+    customTimeblockRequests,
     effectiveTimeblockConfig,
     runTimeblockProposalEngine,
   ])
@@ -4466,6 +4552,14 @@ export function PureCalendarShell({
           prev ? { ...prev, proposals: result.proposals } : prev,
         )
         setLastAcceptedBatch(result.undoBatch)
+        // Propagate acceptance back to the Cross-App Proposal Bus for any live bus candidates
+        const committedSet = new Set(result.undoBatch.proposalIds)
+        const bus = getSharedProposalBus()
+        for (const proposal of autoTimeblockPlan.proposals) {
+          if (committedSet.has(proposal.id) && proposal.busEnvelopeId) {
+            void bus.decide(proposal.busEnvelopeId, 'accept')
+          }
+        }
         recordUserOperation(
           'calendar.event.create',
           `Accepted ${result.undoBatch.createdEventIds.length} auto-timeblock proposal(s)`,
@@ -4504,27 +4598,35 @@ export function PureCalendarShell({
   }, [autoTimeblockPlan, handleCommitProposals])
 
   const handleRejectTimeblock = useCallback((proposalId: string) => {
-    setAutoTimeblockPlan(prev =>
-      prev
-        ? {
-            ...prev,
-            proposals: rejectProposedTimeblock(prev.proposals, proposalId),
-          }
-        : prev,
-    )
+    setAutoTimeblockPlan(prev => {
+      if (!prev) return prev
+      const target = prev.proposals.find(p => p.id === proposalId)
+      if (target?.busEnvelopeId) {
+        void getSharedProposalBus().decide(target.busEnvelopeId, 'dismiss')
+      }
+      return {
+        ...prev,
+        proposals: rejectProposedTimeblock(prev.proposals, proposalId),
+      }
+    })
   }, [])
 
   const handleRejectAllTimeblocks = useCallback(() => {
-    setAutoTimeblockPlan(prev =>
-      prev
-        ? {
-            ...prev,
-            proposals: prev.proposals.map(p =>
-              p.status === 'proposed' ? { ...p, status: 'rejected' as const } : p,
-            ),
-          }
-        : prev,
-    )
+    setAutoTimeblockPlan(prev => {
+      if (!prev) return prev
+      const bus = getSharedProposalBus()
+      for (const p of prev.proposals) {
+        if (p.status === 'proposed' && p.busEnvelopeId) {
+          void bus.decide(p.busEnvelopeId, 'dismiss')
+        }
+      }
+      return {
+        ...prev,
+        proposals: prev.proposals.map(p =>
+          p.status === 'proposed' ? { ...p, status: 'rejected' as const } : p,
+        ),
+      }
+    })
   }, [])
 
   const handleUndoLastTimeblockAccept = useCallback(() => {

@@ -395,6 +395,8 @@ const TagRow = styled.div`
   flex-wrap: wrap;
   align-items: center;
   gap: 5px;
+  min-width: 0;
+  max-width: 100%;
 `
 
 const PriorityTag = styled.span<{ $priority: TimeblockPriority }>`
@@ -429,18 +431,51 @@ const PriorityTag = styled.span<{ $priority: TimeblockPriority }>`
       : 'none'};
 `
 
-const SourceTag = styled.span`
+type OriginTone = 'working' | 'done' | 'made-by-ai' | 'people'
+
+/**
+ * A live Proposal Bus candidate's label reads "From <App>": colour it by the sending app (Mail blue, Tasks green, Meet violet,
+ * Whiteboard teal). Anything else (PureCalendar, Focus Defense) stays a quiet grey tag.
+ */
+function sourceOriginTone(label: string): OriginTone | null {
+  if (!/^From\s/i.test(label)) return null
+  if (/PureMail/i.test(label)) return 'working'
+  if (/PureTasks/i.test(label)) return 'done'
+  if (/PureMeet/i.test(label)) return 'made-by-ai'
+  if (/PureWhiteboard/i.test(label)) return 'people'
+  return 'working'
+}
+
+const SourceTag = styled.span<{ $origin?: OriginTone | null }>`
   display: inline-flex;
   align-items: center;
+  box-sizing: border-box;
+  max-width: 100%;
+  min-width: 0;
   padding: 0 6px;
   border: 1px solid var(--n-line, var(--platform-colors-border));
   border-radius: 0;
   background: var(--n-panel, var(--platform-colors-surface-subtle));
   color: var(--n-soft, var(--platform-colors-text-secondary));
+  font-family: var(--platform-typography-font-family, sans-serif);
   font-size: 10.5px;
   font-weight: 600;
   line-height: 16px;
   font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+
+  ${({ $origin }) =>
+    $origin
+      ? `
+    padding-left: 5px;
+    border-color: var(--p-${$origin}-line, var(--n-line));
+    border-left: 3px solid var(--p-${$origin}-text, var(--p-text));
+    background: var(--p-${$origin}-tint, var(--n-panel));
+    color: var(--p-${$origin}-on-tint, var(--n-ink));
+  `
+      : ''}
 `
 
 const StatusTag = styled.span<{ $tone: 'done' | 'muted' }>`
@@ -892,7 +927,12 @@ export function AutoTimeblockPanel({
                       <PriorityTag $priority={proposal.priority}>
                         {proposal.priority}
                       </PriorityTag>
-                      <SourceTag>{proposal.sourceLabel}</SourceTag>
+                      <SourceTag
+                        $origin={sourceOriginTone(proposal.sourceLabel)}
+                        title={proposal.sourceLabel}
+                      >
+                        {proposal.sourceLabel}
+                      </SourceTag>
                     </TagRow>
                   </CardTop>
 
