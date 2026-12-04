@@ -5,6 +5,10 @@ import type {
   EventLifecycle,
 } from '../types'
 import {
+  proposalAppDisplayName,
+  type PureProposalEnvelope,
+} from './proposalBus'
+import {
   createDraftEvent,
   dateKeyInTimeZone,
   eventsInRange,
@@ -33,6 +37,8 @@ export interface TimeblockRequest {
   taskId?: string
   calendarId?: string
   notes?: string
+  busEnvelopeId?: string
+  busUndoToken?: string
 }
 
 export interface AutoTimeblockConfig {
@@ -100,6 +106,8 @@ export interface ProposedTimeblock {
   lifecycle: EventLifecycle
   status: ProposedTimeblockStatus
   stagedEventId?: string
+  busEnvelopeId?: string
+  busUndoToken?: string
 }
 
 export type UnschedulableQuickAction =
@@ -692,6 +700,8 @@ export function generateAutoTimeblockPlan(
         notes: req.notes,
         lifecycle: 'draft',
         status: 'proposed',
+        ...(req.busEnvelopeId ? { busEnvelopeId: req.busEnvelopeId } : {}),
+        ...(req.busUndoToken ? { busUndoToken: req.busUndoToken } : {}),
       })
       continue
     }
@@ -1255,6 +1265,86 @@ export function normalizeCrossAppProposals(
     })
   })
   return out
+}
+
+/**
+ * Converts a canonical PureProposalEnvelope targeting PureCalendar into a staged
+ * TimeblockRequest with origin provenance (e.g. From PureMail, From PureTasks).
+ */
+export function envelopeToTimeblockRequest(
+  envelope: PureProposalEnvelope,
+): TimeblockRequest | null {
+  if (envelope.targetApp !== 'purecalendar') return null
+  const title = envelope.title.trim()
+  if (!title) return null
+
+  const meta = envelope.metadata ?? {}
+  const rawDuration =
+    typeof meta.durationMinutes === 'number' && Number.isFinite(meta.durationMinutes)
+      ? Math.max(15, Math.min(240, Math.round(meta.durationMinutes)))
+      : 45
+
+  const rawPriority = typeof meta.priority === 'string' ? meta.priority.toLowerCase() : ''
+  const priority: TimeblockPriority =
+    rawPriority === 'urgent' || rawPriority === 'high' || rawPriority === 'low'
+      ? rawPriority
+      : 'medium'
+
+  const rawWindow = typeof meta.preferredWindow === 'string' ? meta.preferredWindow.toLowerCase() : ''
+  const timeHint = typeof meta.timeHint === 'string' ? meta.timeHint : ''
+  let preferredWindow: PreferredWindow =
+    rawWindow === 'morning' || rawWindow === 'afternoon' ? rawWindow : 'any'
+  if (preferredWindow === 'any' && timeHint) {
+    const meridiemMatch = timeHint.match(/\b(\d{1,2})(?::\d{2})?\s*(am|pm)\b/i)
+    if (meridiemMatch) {
+      const hour = Number(meridiemMatch[1])
+      const mer = meridiemMatch[2]!.toLowerCase()
+      if (mer === 'am' && hour >= 6 && hour <= 11) {
+        preferredWindow = 'morning'
+      } else if (mer === 'pm' && (hour === 12 || (hour >= 1 && hour <= 5))) {
+        preferredWindow = 'afternoon'
+      }
+      // Out-of-hours hints like 10:00 PM stay 'any' rather than being misclassified as morning.
+    } else if (/\bmorning\b/i.test(timeHint)) {
+      preferredWindow = 'morning'
+    } else if (/\bafternoon\b/i.test(timeHint)) {
+      preferredWindow = 'afternoon'
+    } else {
+      const hour24Match = timeHint.match(/\b([01]?\d|2[0-3]):[0-5]\d\b/)
+      if (hour24Match) {
+        const h24 = Number(hour24Match[1])
+        if (h24 >= 6 && h24 < 12) preferredWindow = 'morning'
+        else if (h24 >= 12 && h24 <= 17) preferredWindow = 'afternoon'
+      }
+    }
+  }
+
+  const deadline =
+    typeof meta.deadline === 'string' && /^\d{4}-\d{2}-\d{2}/.test(meta.deadline.trim())
+      ? meta.deadline.trim().slice(0, 10)
+      : undefined
+
+  const sourceLabel = `From ${proposalAppDisplayName(envelope.sourceApp)}`
+  const provenanceParts = [
+    `${sourceLabel}: ${envelope.origin.label}`,
+    envelope.origin.senderOrSpeaker ? `(${envelope.origin.senderOrSpeaker})` : '',
+    timeHint ? `Hint: ${timeHint}` : '',
+    envelope.body ? envelope.body : '',
+  ].filter(Boolean)
+
+  return {
+    id: `bus_${envelope.id}`,
+    title,
+    durationMinutes: rawDuration,
+    priority,
+    ...(deadline ? { deadline } : {}),
+    preferredWindow,
+    kind: 'imported',
+    sourceLabel,
+    notes: provenanceParts.join(' · '),
+    busEnvelopeId: envelope.id,
+    busUndoToken: envelope.undoToken,
+  }
 }
 
 /**

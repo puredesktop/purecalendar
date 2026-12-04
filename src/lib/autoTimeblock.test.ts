@@ -7,6 +7,7 @@ import {
   computeFreeSlots,
   countActiveEvents,
   DEFAULT_AUTO_TIMEBLOCK_CONFIG,
+  envelopeToTimeblockRequest,
   generateAutoTimeblockPlan,
   normalizeCrossAppProposals,
   openStoreTasksToRequests,
@@ -16,6 +17,7 @@ import {
   undoAcceptedTimeblockBatch,
   type TimeblockRequest,
 } from './autoTimeblock'
+import { createProposalEnvelope } from './proposalBus'
 import type { CalendarEvent } from '../types'
 
 const TZ = 'America/Los_Angeles'
@@ -506,5 +508,53 @@ describe('autoTimeblock engine', () => {
     expect(undone.store.removedEventIds).toContain('g:primary:synced_123')
     // User's manual task reschedule was preserved!
     expect(undone.store.tasks[0]!.scheduledStart).toBe(manualRescheduleStart)
+  })
+
+  it('converts live PureProposalEnvelopes from PureMail and PureTasks into staged candidate timeblocks', () => {
+    const mailEnv = createProposalEnvelope({
+      sourceApp: 'puremail',
+      targetApp: 'purecalendar',
+      kind: 'calendar_block',
+      title: 'Budget sync with Dr. Elena Vance',
+      body: 'Confirm Q4 grant budget line items.',
+      metadata: { durationMinutes: 30, timeHint: 'Tomorrow 10:00 AM', priority: 'high' },
+      origin: {
+        app: 'puremail',
+        itemId: 'thread-q4',
+        label: 'Re: Q4 Grant Budget',
+        senderOrSpeaker: 'Dr. Elena Vance',
+      },
+    })
+    const taskEnv = createProposalEnvelope({
+      sourceApp: 'puretasks',
+      targetApp: 'purecalendar',
+      kind: 'calendar_block',
+      title: 'Deep work: Write methods section',
+      body: 'Scheduled from PureTasks Intake.',
+      metadata: { durationMinutes: 60, preferredWindow: 'afternoon', priority: 'medium' },
+      origin: {
+        app: 'puretasks',
+        itemId: 'task-methods',
+        label: 'Methods Draft',
+      },
+    })
+
+    const req1 = envelopeToTimeblockRequest(mailEnv)!
+    const req2 = envelopeToTimeblockRequest(taskEnv)!
+    expect(req1.sourceLabel).toBe('From PureMail')
+    expect(req1.preferredWindow).toBe('morning')
+    expect(req1.busEnvelopeId).toBe(mailEnv.id)
+    expect(req2.sourceLabel).toBe('From PureTasks')
+    expect(req2.preferredWindow).toBe('afternoon')
+    expect(req2.busEnvelopeId).toBe(taskEnv.id)
+
+    const config = DEFAULT_AUTO_TIMEBLOCK_CONFIG(TZ, '2026-12-07', {
+      horizonDays: 3,
+      nowMs: Date.parse(instantFromZonedWallTime('2026-12-07', 8, 0, TZ)),
+    })
+    const plan = generateAutoTimeblockPlan([req1, req2], [], config)
+    expect(plan.proposals).toHaveLength(2)
+    expect(plan.proposals.every(p => p.status === 'proposed' && p.lifecycle === 'draft')).toBe(true)
+    expect(plan.proposals.map(p => p.busEnvelopeId).sort()).toEqual([mailEnv.id, taskEnv.id].sort())
   })
 })
