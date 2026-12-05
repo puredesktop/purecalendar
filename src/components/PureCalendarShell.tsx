@@ -747,6 +747,10 @@ const DetailsOverlayBackdrop = styled.div`
 const DetailsOverlay = styled.section`
   display: grid;
   grid-template-rows: auto minmax(0, 1fr);
+  /* One column that never grows past the sheet: an implicit auto track sizes
+     to its widest control's min-content and pushes the form past the edge. */
+  grid-template-columns: minmax(0, 1fr);
+  min-width: 0;
   width: min(960px, calc(100vw - 56px));
   max-height: min(820px, calc(100vh - 56px));
   overflow: hidden;
@@ -823,6 +827,7 @@ const DetailsOverlayHeader = styled.div`
   align-items: center;
   justify-content: space-between;
   gap: 18px;
+  min-width: 0;
   padding: 18px 22px;
   border-bottom: 1px solid var(--platform-colors-border);
   background: color-mix(
@@ -921,6 +926,9 @@ const DetailsHeaderCopy = styled.div`
 `
 
 const DetailsOverlayBody = styled.div`
+  box-sizing: border-box;
+  min-width: 0;
+  max-width: 100%;
   min-height: 0;
   overflow: auto;
   padding: 22px;
@@ -933,6 +941,8 @@ const DetailsOverlayBody = styled.div`
 
 const DetailsPanel = styled.div`
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  min-width: 0;
   gap: 18px;
   padding: 18px;
   border: 0;
@@ -945,9 +955,14 @@ const DetailsEventGrid = styled.div`
   grid-template-columns: minmax(0, 1.45fr) minmax(280px, 0.75fr);
   gap: 18px;
   align-items: start;
+  min-width: 0;
+
+  > * {
+    min-width: 0;
+  }
 
   @media (max-width: 900px) {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
 `
 
@@ -955,14 +970,20 @@ const DetailsFormGrid = styled.div`
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 12px;
+  min-width: 0;
+
+  > * {
+    min-width: 0;
+  }
 
   @media (max-width: 720px) {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
 `
 
 const DetailsFullWidth = styled.div`
   grid-column: 1 / -1;
+  min-width: 0;
 `
 
 const DetailsSummaryPanel = styled.aside`
@@ -2559,6 +2580,8 @@ const AgendaRow = styled(EventBlock)`
 
 const FieldStack = styled.div`
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  min-width: 0;
   gap: 10px;
   margin: 14px 0;
 `
@@ -2594,6 +2617,10 @@ const WeekdayToggle = styled.button<{ $active: boolean }>`
 
 const FieldLabel = styled.label`
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  box-sizing: border-box;
+  min-width: 0;
+  max-width: 100%;
   gap: 5px;
   color: var(--platform-colors-text-secondary);
   font-size: var(--platform-typography-font-size-xs);
@@ -2605,6 +2632,8 @@ const FieldLabel = styled.label`
   textarea,
   select {
     width: 100%;
+    max-width: 100%;
+    min-width: 0;
     box-sizing: border-box;
     padding: 8px 10px;
     border: 1px solid var(--platform-colors-border);
@@ -2630,9 +2659,11 @@ const FieldLabel = styled.label`
 
 const StageRow = styled.div`
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+  min-width: 0;
   color: var(--platform-colors-text);
   font-size: var(--platform-typography-font-size-sm);
   font-weight: 500;
